@@ -66,28 +66,29 @@ def get_reg(config: argparse.Namespace) -> nn.Module:
         reg = get_tv(config)
     return reg
 
-def unpack_measurements(y_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    # y_in packs the zero-filled measured k-space (channels 0:2) together with the
-    # per-frame k-space mask (channels 2:4), so that nmAPG's batch subsetting y[idx]
-    # keeps each frame's mask aligned with its measurements (see prepare_inverse_case).
-    return y_in[:, :2], y_in[:, 2:]
+def unpack_measurements(y_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # y_in packs the zero-filled measured k-space, together with the
+    # per-frame k-space mask  and estimated sensitivity maps, so that nmAPG's batch
+    # subsetting y[idx] keeps each frame's mask and maps aligned with its measurements
+    # (see prepare_inverse_case).
+    return y_in.chunk(3, dim=1)
 
 def complex_l2(val: torch.Tensor, y_in: torch.Tensor, forw: nn.Module, config: argparse.Namespace) -> torch.Tensor:
-    kdata, mask = unpack_measurements(y_in)
-    diff = mask * forw(val) - kdata
+    kdata, mask, maps = unpack_measurements(y_in)
+    diff = mask * forw(val, maps) - kdata
     df = 0.5 * (diff.abs() ** 2).sum((1,2,3))
     return df.reshape(-1)
 
 def magnitude_l1(val: torch.Tensor, y_in: torch.Tensor, forw: nn.Module, config: argparse.Namespace) -> torch.Tensor:
-    kdata, mask = unpack_measurements(y_in)
-    val_abs = complex_abs(mask * forw(val))
+    kdata, mask, maps = unpack_measurements(y_in)
+    val_abs = complex_abs(mask * forw(val, maps))
     y_abs = complex_abs(kdata)
     df = real_abs(val_abs - y_abs).sum((1,2,3))
     return df.reshape(-1)
 
 def log_magnitude(val: torch.Tensor, y_in: torch.Tensor, forw: nn.Module, config: argparse.Namespace) -> torch.Tensor:
-    kdata, mask = unpack_measurements(y_in)
-    val_abs = complex_abs(mask * forw(val))
+    kdata, mask, maps = unpack_measurements(y_in)
+    val_abs = complex_abs(mask * forw(val, maps))
     y_abs = complex_abs(kdata)
     diff = torch.log(val_abs + 1e-8) - torch.log(y_abs + 1e-8)
     df = 0.5 * (diff ** 2).sum((1,2,3))
@@ -141,8 +142,8 @@ def get_functions(config: argparse.Namespace, regularizer: nn.Module, forw: nn.M
         # pass give both. The energy is assembled in the same order as energy(), so nmAPG's line search
         # compares identical values whichever function produced them.
         with torch.no_grad():
-            kdata, mask = unpack_measurements(y_in)
-            diff = mask * forw(val) - kdata
+            kdata, mask, maps = unpack_measurements(y_in)
+            diff = mask * forw(val, maps) - kdata
             df = 0.5 * (diff.abs() ** 2).sum((1,2,3))
             if config.init_reg_abs:
                 val_abs = complex_abs(val)
@@ -154,7 +155,7 @@ def get_functions(config: argparse.Namespace, regularizer: nn.Module, forw: nn.M
                 reg = (config.lambda_recon * reg).reshape(val.shape[0], -1).sum(1)
                 reg_grad = reg_grad.reshape(val.shape)
             fun = config.lambda_st * df.reshape(-1) + reg.reshape(-1)
-            grad = config.lambda_st * adj(mask * diff) + config.lambda_recon * reg_grad
+            grad = config.lambda_st * adj(mask * diff, maps) + config.lambda_recon * reg_grad
         return fun.reshape(-1), grad
 
     def energy_grad(val: torch.Tensor, y_in: torch.Tensor) -> torch.Tensor:

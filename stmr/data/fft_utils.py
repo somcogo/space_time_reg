@@ -1,5 +1,5 @@
 import torch
-from fastmri import fftshift, ifftshift
+from fastmri import fftshift, ifftshift, complex_mul, complex_conj
 from torch import nn
 
 
@@ -95,6 +95,36 @@ class MaskedIFT(nn.Module):
     def forward(self, spectrum: torch.Tensor):
         spectrum = spectrum * self.mask
         return ifft2c_new(spectrum.movedim(1, -1)).movedim(-1, 1)
+
+class SenseFT(nn.Module):
+    def __init__(self, maps, mask=None):
+        super().__init__()
+        self.register_buffer("maps", maps)
+        self.register_buffer("mask", mask)
+
+    def forward(self, image: torch.Tensor, maps=None):
+        maps = maps if maps is not None else self.maps
+        # image: (T, 2, D, H, W)
+        coil_imgs = complex_mul(image[:, None].movedim(2, -1), maps.unflatten(1, (-1, 2)).movedim(2, -1)) # (T, C, D, H, W, 2)
+        spectrum = fft2c_new(coil_imgs).movedim(-1, 2).flatten(1, 2)
+        if self.mask is not None:
+            spectrum = spectrum * self.mask
+        return spectrum
+        
+class SenseIFT(nn.Module):
+    def __init__(self, maps, mask=None):
+        super().__init__()
+        self.register_buffer("maps", maps)
+        self.register_buffer("mask", mask)
+
+    def forward(self, spectrum: torch.Tensor, maps=None):
+        maps = maps if maps is not None else self.maps
+        # spectrum: (T, 2C, D, H, W)
+        if self.mask is not None:
+            spectrum = spectrum * self.mask
+        spectrum = spectrum.unflatten(1, (-1, 2))
+        imgs = ifft2c_new(spectrum.movedim(2, -1)) # (T, C, D, H, W, 2)
+        return complex_mul(complex_conj(maps.unflatten(1, (-1, 2)).movedim(2, -1)), imgs).sum(1).movedim(-1, 1)
 
 class FTAndSubsample(nn.Module):
     def __init__(self, kspace_mask):

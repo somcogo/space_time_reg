@@ -54,6 +54,8 @@ class Config:
     cmr_raw: bool = False  # cmr_P*: load the challenge's own single-coil .mat (data/raw/cmrxrecon)
     #                        instead of the processed _norm file = it x a real scale per patient x
     #                        a per-frame sign; normalize_data removes the scale, the sign is invisible
+    multicoil: bool = False
+    map_threshold: float = 0.05 # zero the map where the low-res RSS is below this fraction of its maximum
     reverse_frames: bool = False  # load the frames in reverse time order (forward/backward motion check)
     voxel_spacing: list[float] | None = None # in mm, with order (d, h, w).
 

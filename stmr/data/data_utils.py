@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 from . import spare_data
-from .fft_utils import FastmriFT, FastmriIFT, MaskedFT, MaskedIFT
+from .fft_utils import FastmriIFT, ifft2c_new, SenseFT, SenseIFT
 
 # Anchor data paths to the repo root (this file is <root>/stmr/data/data_utils.py), so loading
 # works from any working directory -- e.g. a notebook in notebooks/, not just the repo root.
@@ -24,8 +24,8 @@ def _cmr(name: str) -> str:
 CMR_VIEWS = ('sax', 'lax')
 
 
-def _cmr_challenge_slice(patient: str, slices: list[int], view: str = 'sax') -> torch.Tensor:
-    """Full single-coil k-space of slices straight from the challenge release, [T, 2, D, H, W].
+def _cmr_challenge_slice(patient: str, slices: list[int], view: str = 'sax', coil: str = "SingleCoil") -> torch.Tensor:
+    """Full k-space of slices straight from the challenge release, [T, 2, D, H, W] for single-coil, [T, 2C, D, H, W] for multi-coil data.
 
     view 'sax': the short-axis stack (P001: 10 slices of 204 x 512). 'lax': the long-axis file,
     whose "slices" are separate views, not a stack (P001: 3 of 204 x 448).
@@ -35,11 +35,15 @@ def _cmr_challenge_slice(patient: str, slices: list[int], view: str = 'sax') -> 
     import h5py
     if view not in CMR_VIEWS:
         raise ValueError(f"Unknown view {view!r}; one of {CMR_VIEWS}")
-    path = (_DATA_ROOT / "raw" / "cmrxrecon" / "ChallengeData" / "SingleCoil" / "Cine"
+    path = (_DATA_ROOT / "raw" / "cmrxrecon" / "ChallengeData" / coil / "Cine"
             / "TrainingSet" / "FullSample" / f"P{patient}" / f"cine_{view}.mat")
     with h5py.File(path, "r") as f:
-        k = f["kspace_single_full"][:, slices]  # [T, D, H, W] of (real, imag) records
-    return torch.from_numpy(np.stack([k["real"], k["imag"]], axis=1))
+        if coil == "SingleCoil":
+            k = f["kspace_single_full"][:, slices]  # [T, D, H, W] of (real, imag) records
+            return torch.from_numpy(np.stack([k["real"], k["imag"]], axis=1))
+        else:
+            k = f["kspace_full"][:, slices]  # [T, D, C, H, W] of (real, imag) records
+            return torch.from_numpy(np.stack([k["real"], k["imag"]], axis=3)).permute(0, 2, 3, 1, 4, 5).flatten(1, 2)
 
 
 def complex_abs(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -59,13 +63,15 @@ class DatasetSpec:
     replace ad hoc `'cmr' in config.dataset` string checks elsewhere in the pipeline
     (registration.py's joint recon+motion optimizer, losses.py's complex-image handling)."""
     load: Callable[[argparse.Namespace], tuple]
-    operators: Callable[[argparse.Namespace, torch.Tensor], tuple]
+    operators: Callable[[argparse.Namespace, torch.Tensor, torch.Tensor], tuple]
     is_complex_img: bool
     joint_recon: bool
 
 
 def _cmr_load(config: argparse.Namespace) -> tuple:
     view = getattr(config, 'view', 'sax')
+    use_multicoil = getattr(config, 'multicoil', False)
+    coil = "MultiCoil" if use_multicoil else "SingleCoil"
     # The processed _norm files (and so cmr_test2) exist for the SAX stack only.
     if view != 'sax' and (config.dataset == 'cmr_test2' or not getattr(config, 'cmr_raw', False)):
         raise ValueError(f"view={view!r} reads the challenge .mat: needs a cmr_P* dataset with "
@@ -81,7 +87,7 @@ def _cmr_load(config: argparse.Namespace) -> tuple:
     else:
         patient = config.dataset.split('_')[1][1:]
         if getattr(config, 'cmr_raw', False):
-            gt_kspace_data = _cmr_challenge_slice(patient, config.slices, view)
+            gt_kspace_data = _cmr_challenge_slice(patient, config.slices, view, coil)
         else:
             gt_kspace_data = torch.load(_cmr(f'training_p{patient}_single_coil_full_cine_sax_norm.pt'))[:,config.slices].permute(0, 4, 1, 2, 3)
         gt_kspace_data = gt_kspace_data[config.start_frame:config.start_frame + config.time_points]
@@ -99,17 +105,26 @@ def _cmr_load(config: argparse.Namespace) -> tuple:
     return raw_kspace_data, gt_kspace_data, kspace_mask
 
 
-def _cmr_operators(config: argparse.Namespace, mask: torch.Tensor) -> tuple:
+def _cmr_operators(config: argparse.Namespace, kspace: torch.Tensor, mask: torch.Tensor) -> tuple:
     if config.dataset == 'cmr_test2':
-        full_forw = FastmriFT()
-        full_adj = FastmriIFT()
-        forw_subs = FastmriFT()
-        forw_subs_adj = FastmriIFT()
+        maps = torch.zeros_like(kspace)
+        maps[:, 0] = 1
+        full_forw = SenseFT(maps)
+        full_adj = SenseIFT(maps)
+        forw_subs = SenseFT(maps)
+        forw_subs_adj = SenseIFT(maps)
     else:
-        full_forw = FastmriFT()
-        full_adj = FastmriIFT()
-        forw_subs = MaskedFT(mask)
-        forw_subs_adj = MaskedIFT(mask)
+        use_multicoil = getattr(config, "multicoil", False)
+        if use_multicoil:
+            H = kspace.shape[-2]
+            maps = estimate_maps_acs(kspace, _acs_rows(H, getattr(config, "acs_lines", 24)), getattr(config, "map_threshold", 0.05))
+        else:
+            maps = torch.zeros_like(kspace)
+            maps[:, 0] = 1
+        full_forw = SenseFT(maps)
+        full_adj = SenseIFT(maps)
+        forw_subs = SenseFT(maps, mask)
+        forw_subs_adj = SenseIFT(maps, mask)
     return full_forw, full_adj, forw_subs, forw_subs_adj
 
 
@@ -132,8 +147,8 @@ def _get_family(config: argparse.Namespace) -> DatasetSpec:
 def get_data(config: argparse.Namespace) -> list[torch.Tensor]:
     return _get_family(config).load(config)
 
-def get_operators(config: argparse.Namespace, mask: torch.Tensor) -> list[nn.Module]:
-    return _get_family(config).operators(config, mask)
+def get_operators(config: argparse.Namespace, kspace: torch.Tensor, mask: torch.Tensor) -> list[nn.Module]:
+    return _get_family(config).operators(config, kspace, mask)
 
 def get_dataset_capabilities(config: argparse.Namespace) -> DatasetSpec:
     return _get_family(config)
@@ -163,6 +178,18 @@ def get_init(config: argparse.Namespace, raw_kspace_data: torch.Tensor, gt_im: t
         # template keeps its GT; non-template frames begin static and are moved by the flow.
         recon_init = nn.Parameter(gt_im[0:1].expand_as(gt_im).clone().to(config.device), requires_grad=True)
     return recon_init
+
+
+def estimate_maps_acs(kspace: torch.Tensor, acs_rows, threshold, eps=1e-8):
+    """kspace [T, 2C, D, H, W] measured; returns maps [T, 2C, D, H, W] with sum_c |S_c|^2 = 1."""
+    only_acs_rows = torch.zeros_like(kspace)
+    only_acs_rows[..., list(acs_rows), :] = kspace[..., list(acs_rows), :]
+    only_acs_rows = only_acs_rows.unflatten(1, (-1, 2))
+    coil_imgs = ifft2c_new(only_acs_rows.movedim(2, -1)).movedim(-1, 2)
+    rss = (coil_imgs**2).sum(dim=(1,2), keepdim=True).sqrt()
+    maps = coil_imgs / (rss + eps)
+    rssmax = rss.amax(dim=(-2, -1), keepdim=True)
+    return (maps * (rss >= threshold * rssmax)).flatten(1, 2)
 
     
 def _acs_rows(h: int, acs: int) -> set[int]:
@@ -270,7 +297,7 @@ def generate_kt_vd_mask(shape: torch.Size, factor: int, acs: int = 24, sigma: fl
 MASKS = ('st', 'random', 'random2', 'kt', 'kt_random', 'vd', 'kt_vd')
 
 def get_kspace_mask(config, kspace_data, factor):
-    """The sampling mask config.mask (one of MASKS), [T, 2, D, H, W] bool; rows = H = phase encode.
+    """The sampling mask config.mask (one of MASKS), [T, 2*C, D, H, W] bool; rows = H = phase encode.
 
     The random masks draw from their own RNG seeded with config.mask_seed, not from the global
     state. So the mask does not change with config.seed (repeats with other seeds stay paired on

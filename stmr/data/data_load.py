@@ -3,13 +3,14 @@ from logging import Logger
 
 import torch
 from torch import nn
+import fastmri
 
 from stmr.config import Config
 from stmr.state import EvalInputs, Inputs
 from stmr.utils.spatial_utils import get_phi_shape
 
 from .data_utils import get_data, get_init, get_operators
-from .fft_utils import MaskedFT
+from .fft_utils import SenseFT, ifft2c_new
 from .known_motion import synthesize
 from .noise import add_image_noise, add_kspace_noise
 from .recon_init import init_using_nmAPG, init_with_grad_desc
@@ -59,15 +60,17 @@ def prepare_data(config: Config) -> PreparedData:
     raw_kspace_data = raw_kspace_data.to(dt)
     gt_kspace_data = gt_kspace_data.to(dt)
 
-    full_forw, full_adj, forw_subs, forw_subs_adj = get_operators(config, kspace_mask)
+    full_forw, full_adj, forw_subs, forw_subs_adj = get_operators(config, raw_kspace_data, kspace_mask)
     forw_subs = forw_subs.to(config.device)
     forw_subs_adj = forw_subs_adj.to(config.device)
+
 
     # Normalise data: one scale for all loaded time points, the maximum of the GT magnitude image, so the
     # relative brightness between frames is kept (the FFT is linear, so scaling k-space scales the image
     # by the same factor). The magnitude, not |re|/|im|, so the scale does not depend on the image phase.
     if getattr(config, 'normalize_data', False):
-        gt_scale = (full_adj(gt_kspace_data) ** 2).sum(dim=1).sqrt().max()
+        coil_imgs = ifft2c_new(gt_kspace_data.unflatten(1, (-1, 2)).movedim(2, -1))  # [T, C, D, H, W, 2]
+        gt_scale = fastmri.rss_complex(coil_imgs, dim=1).unsqueeze(1).max() # [T, 1, D, H, W]
         raw_kspace_data = raw_kspace_data / gt_scale
         gt_kspace_data = gt_kspace_data / gt_scale
 
@@ -91,7 +94,12 @@ def prepare_data(config: Config) -> PreparedData:
     # which the old row-subsampled representation could not express.
     fixed = raw_kspace_data.to(config.device)
     fixed = add_kspace_noise(fixed, kspace_mask.to(config.device), config.kspace_noise_sigma)
-    gt_im = full_adj(gt_kspace_data).to(config.device)
+
+    coil_imgs = ifft2c_new(gt_kspace_data.unflatten(1, (-1, 2)).movedim(2, -1))  # [T, C, D, H, W, 2]
+    rss = fastmri.rss_complex(coil_imgs, dim=1).unsqueeze(1).to(config.device) # [T, 1, D, H, W]
+    sense = full_adj(gt_kspace_data).to(config.device)
+    mag = fastmri.complex_abs(sense.movedim(1, -1)).unsqueeze(1)
+    gt_im = torch.where(mag > 0, rss * sense / mag, torch.cat([rss, torch.zeros_like(rss)], dim=1))
 
     init = get_init(config, raw_kspace_data, gt_im,
                     forw_subs_adj(fixed).to(config.device), kspace_mask)
@@ -114,15 +122,16 @@ def prepare_inputs(config: Config, logger: Logger, writer=None) -> tuple[Inputs,
     init_batched = fold_slices(init)
     fixed_batched = fold_slices(fixed)
     kspace_mask_batched = fold_slices(kspace_mask)
+    maps_batched = fold_slices(data.full_forw.maps)
     gt_im_batched = fold_slices(gt_im)
     if config.init_skip:
         recon = init_batched.detach()
     elif config.use_nmapg:
         # nmAPG optimizes frames as batch items and drops converged ones, indexing x[idx]
-        # and y[idx] but not the forward operator. Packing the mask into y as extra
-        # channels keeps each frame's mask aligned with its measurements under that
-        # subsetting; the data-fit functions unpack it again.
-        packed_measurements = torch.cat([fixed_batched, kspace_mask_batched.to(fixed_batched)], dim=1)
+        # and y[idx] but not the forward operator. Packing the mask and sensitivity maps into y
+        # as extra channels keeps each frame's mask and map aligned with its measurements under
+        # that subsetting; the data-fit functions unpack it again.
+        packed_measurements = torch.cat([fixed_batched, kspace_mask_batched.to(fixed_batched), maps_batched.to(fixed_batched)], dim=1)
         callback = None
         if writer is not None:
             # Built here (not by the caller) because it needs gt_im/kspace_mask, which only
@@ -135,7 +144,7 @@ def prepare_inputs(config: Config, logger: Logger, writer=None) -> tuple[Inputs,
                                     full_adj, logger, callback=callback)
     else:
         init_batched = nn.Parameter(init_batched)
-        forw_subs_batched = MaskedFT(kspace_mask_batched).to(config.device)
+        forw_subs_batched = SenseFT(maps_batched, kspace_mask_batched).to(config.device)
         recon, _ = init_with_grad_desc(config, init_batched, fixed_batched, forw_subs_batched)
     recon = unfold_slices(recon, fixed.shape[2])
 

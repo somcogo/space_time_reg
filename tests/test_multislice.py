@@ -12,7 +12,7 @@ from torch import nn
 
 from stmr.config import Config, build_velocity_kwargs, parse_cli
 from stmr.data.data_load import fold_slices, unfold_slices
-from stmr.data.fft_utils import FastmriFT, FastmriIFT, MaskedFT
+from stmr.data.fft_utils import FastmriFT, MaskedFT, SenseFT, SenseIFT
 from stmr.data.recon_init import get_reg, init_using_nmAPG
 from stmr.losses.losses import calculate_losses, grad_phi_loss
 from stmr.metrics.calc_metrics import get_relevant_loss_names
@@ -59,14 +59,18 @@ def test_folded_init_matches_solving_each_slice_alone():
     mask = torch.zeros(T, 2, D, H, W)
     mask[..., ::3, :] = 1
     kdata = mask * FastmriFT()(0.05 * torch.randn(T, 2, D, H, W, generator=g))
+    maps = torch.zeros(T, 2, D, H, W)   # single-coil unit maps (complex 1), packed into y with the mask
+    maps[:, 0] = 1
+    unit = maps[:1, :, 0]               # the operators' own maps; the data fit uses the ones in y
 
-    def solve(x, k, m):
-        recon, _ = init_using_nmAPG(cfg, x, torch.cat([k, m], dim=1), FastmriFT(), FastmriIFT(), None)
+    def solve(x, k, m, s):
+        packed = torch.cat([k, m, s], dim=1)
+        recon, _ = init_using_nmAPG(cfg, x, packed, SenseFT(unit), SenseIFT(unit), None)
         return recon
 
-    folded = unfold_slices(solve(fold_slices(x0), fold_slices(kdata), fold_slices(mask)), D)
+    folded = unfold_slices(solve(fold_slices(x0), fold_slices(kdata), fold_slices(mask), fold_slices(maps)), D)
     for d in range(D):
-        alone = solve(x0[:, :, d], kdata[:, :, d], mask[:, :, d])
+        alone = solve(x0[:, :, d], kdata[:, :, d], mask[:, :, d], maps[:, :, d])
         assert (folded[:, :, d] - alone).norm() / alone.norm() < 1e-4
 
 
