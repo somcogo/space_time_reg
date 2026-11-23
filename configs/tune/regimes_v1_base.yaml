@@ -1,0 +1,43 @@
+# Step 2 of the regime experiments (2026-11-19): re-tune the motion / joint-loop weights of
+# cmr_tuned_v1 for each new acquisition regime -- SAX AF8, SAX AF10, LAX AF4, LAX AF8, LAX AF10
+# (official 'st' masks, 24 ACS rows). One study per regime: regimes_v1_{sax,lax}_f*.yaml extend
+# this file. This base is not a study itself.
+#
+# What is tuned: lambda_rl2, lambda_grad_phi (motion), recon_lr and the velocity lr, sampled
+# log-uniformly around cmr_tuned_v1's values (refine space): x/10 for the two motion weights
+# (the regime may want a very different temporal weight), x/4 for recon_lr, x/3 for lr (floor
+# above lr_min 1e-5).
+# What is fixed: the prior (lambda_recon 0.0404, recon_scale 3.55). The init sweep
+# log/initsweep/regimes_v1 found it init-optimal in all six regimes (best cell within 0.0005
+# official SSIM), and lambda_recon also weighs the prior in the nmAPG init, so fixing it keeps
+# the init identical across trials. In the joint loop the prior's effective strength is set by
+# recon_lr (lambda_recon x recon_lr x epochs ~ const, see the lambda_recon sweep), which is tuned.
+# Net (5 x 128, omega 35, step 0.5), epochs 500, lrs schedule: cmr_tuned_v1's.
+#   python -m stmr.tune launch configs/tune/regimes_v1_sax_f8.yaml --gpus 0,1,2
+# Then: report -> reeval the top 3 + baselines on the holdout with --controls identity.
+extends: lambdas_v1.yaml  # SAX tune/holdout cases, run settings, pruner, identity control
+todo: base spec of the regimes_v1 studies; launch one of regimes_v1_{sax,lax}_f*.yaml
+name: regimes_v1_base
+
+base_config: configs/cmr_tuned_v1.yaml
+space: refine
+n_trials: 24  # COMPLETE + RUNNING; 4 parameters, a good centre
+space_args:
+  factor: 4.0
+  factors: {lambda_rl2: 10.0, lambda_grad_phi: 10.0, lr: 3.0}
+  center:  # cmr_tuned_v1 (refine_v1 trial 36)
+    lr: 3.7751978772519825e-05
+    recon_lr: 1.2801604738914387e-03
+    lambda_rl2: 1229.1480606146047
+    lambda_grad_phi: 0.09199881376946972
+
+overrides:  # on top of cmr_tuned_v1 (+ lambdas_v1's adjoint false, cmr_raw, epochs 500, seed 0, ...)
+  mask: st
+  acs_lines: 24
+  lambda_recon: 0.04038271188215603  # fixed (= cmr_tuned_v1); see the top
+  recon_scale: 3.55
+
+sampler:
+  name: tpe
+  n_startup_trials: 8  # random trials before TPE (the enqueued centre counts)
+  seed: 0

@@ -255,7 +255,12 @@ def cmrx_official_ssim(pred_recon: torch.Tensor, gt_recon: torch.Tensor) -> floa
     run (D=1) is scored on that slice, so average the runs of the central slices (0-based
     round(sz/2)-2 and round(sz/2)-1, i.e. s3 and s4 for 10 slices). MATLAB's sx (readout) is our
     W and sy (phase) our H; our 2D images are its transpose, which leaves SSIM unchanged.
+
+    4D input [T, 2, H, W] is one slice, as in calc_cmr_eval_metrics (the nmAPG init's batch,
+    exact for D=1; a folded multi-slice batch [T*D, ...] has to be unfolded first).
     """
+    if pred_recon.dim() == 4:
+        pred_recon, gt_recon = pred_recon.unsqueeze(2), gt_recon.unsqueeze(2)
     mag = lambda x: complex_abs(x[:3].detach().movedim(1, -1)).cpu().numpy().astype(np.float32)
     pred, gt = mag(pred_recon), mag(gt_recon)
     D, H, W = gt.shape[1:]

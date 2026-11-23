@@ -47,8 +47,9 @@ def run_init(config: Config) -> dict:
     # prepare_inputs for the same packing).
     packed = torch.cat([fixed, mask.to(fixed)], dim=1)
 
+    # save_visuals=False (sweeps): no TB image grids, figures, gifs or heavy res.pt tensors
     cb = InitTBLogger(writer, gt_im, mask, fixed, config,
-                      log_every=config.log_cadence)
+                      log_every=config.log_cadence, log_images=config.save_visuals)
     t0 = time.time()
     # detached as in prepare_inputs: init is an nn.Parameter, and nmAPG's in-place iterate
     # updates would otherwise grow an autograd graph every iteration.
@@ -65,23 +66,27 @@ def run_init(config: Config) -> dict:
                                                      "L": cb.history["conv/L"][-1],
                                                      "n_active": cb.history["conv/n_active"][-1]},
                                     fixed, mask)
-        final.update(init_quality_metrics(recon.detach(), gt_im))
+        # unfolded [T, 2, D, H, W], so the official SSIM picks frames 0-2 also when D > 1
+        final.update(init_quality_metrics(unfold_slices(recon.detach(), n_slices), data.gt_im))
 
-    # res.pt keeps the pipeline's [T, 2, D, H, W] layout.
+    # res.pt keeps the pipeline's [T, 2, D, H, W] layout. Without save_visuals only the recon and
+    # mask (init / gt_im / fixed are rebuilt from the config by prepare_data).
+    heavy = ({"init": data.init.detach().cpu(), "gt_im": data.gt_im.detach().cpu(),
+              "fixed": data.fixed.detach().cpu()} if config.save_visuals else {})
     torch.save({
-        "recon": unfold_slices(recon.detach(), n_slices).cpu(), "init": data.init.detach().cpu(),
-        "gt_im": data.gt_im.detach().cpu(), "fixed": data.fixed.detach().cpu(),
+        "recon": unfold_slices(recon.detach(), n_slices).cpu(), **heavy,
         "mask": data.kspace_mask.detach().cpu(),
         "history": cb.history, "steps": cb.steps, "final": final,
         "wall_time": wall, "config": config.to_dict(),
     }, os.path.join(config.log_path, "res.pt"))
 
-    make_init_figures(cb.history, cb.steps, recon.detach(), gt_im, fixed, mask,
-                      os.path.join(config.log_path, "figs"))
-    try:
-        generate_tb_gifs(config.log_path, os.path.join(config.log_path, "gifs"), logger=logger)
-    except Exception:
-        logger.exception("tb gif generation failed (non-fatal)")
+    if config.save_visuals:
+        make_init_figures(cb.history, cb.steps, recon.detach(), gt_im, fixed, mask,
+                          os.path.join(config.log_path, "figs"))
+        try:
+            generate_tb_gifs(config.log_path, os.path.join(config.log_path, "gifs"), logger=logger)
+        except Exception:
+            logger.exception("tb gif generation failed (non-fatal)")
 
     row = {"exp_name": config.exp_name, "lambda_recon": config.lambda_recon,
            "recon_scale": config.recon_scale, "iters": len(cb.steps), "wall_time": wall}
