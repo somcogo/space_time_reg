@@ -81,7 +81,7 @@ def test_get_data_and_get_operators_end_to_end():
     assert mask.dtype == torch.bool
     assert (raw[~mask] == 0).all()  # raw is zero-filled at unmeasured entries
 
-    full_forw, full_adj, forw_subs, forw_subs_adj = get_operators(config, mask)
+    full_forw, full_adj, forw_subs, forw_subs_adj = get_operators(config, raw, mask)
     forw_subs, forw_subs_adj = forw_subs.to(config.device), forw_subs_adj.to(config.device)
     full_adj = full_adj.to(config.device)
 

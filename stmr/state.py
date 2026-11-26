@@ -21,7 +21,7 @@ class Inputs:
 
     moving: torch.Tensor          # recon parameter [T, 2, D, H, W]
     moving_inr: object | None     # neural-representation image (None for cmr)
-    fixed: torch.Tensor           # measured k-space [T, 2, D, H, W], zero-filled
+    fixed: torch.Tensor           # measured k-space [T, 2C, D, H, W] (coil-major, C = 1 single-coil), zero-filled
     forward: nn.Module            # forward operator (exposes .mask when masked)
     phi_shape: list               # shape of deformation, [-1, H, W, 2] if D=1 else [-1, D, H, W, 3]
 

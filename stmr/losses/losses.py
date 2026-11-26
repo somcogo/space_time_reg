@@ -4,7 +4,7 @@ import fastmri
 import torch
 
 from stmr.data.data_utils import complex_abs, get_dataset_capabilities
-from stmr.data.fft_utils import fft2c_new, ifft2c_new
+from stmr.data.fft_utils import SenseFT, ifft2c_new
 from stmr.losses.grad_calc import get_Jacobian, get_Laplacian
 from stmr.losses.recon_reg import reg_energy
 from stmr.state import Inputs, LossOutputs, ModelOutputs
@@ -58,6 +58,11 @@ def similarity_loss(config, inputs):
     moving, forw = inputs.moving, inputs.forward
 
     sim_domain = getattr(config, 'sim_domain', 'fourier')
+    if sim_domain in ('image', 'image_mag') and inputs.fixed.shape[1] != 2:
+        # The target below is the inverse FFT of the measured k-space, which for multi-coil
+        # data is a stack of per-coil images, not one image to compare the recon with.
+        raise ValueError(f"sim_domain={sim_domain!r} is single-coil only; use 'fourier' or "
+                         f"'fourier_mag' for multi-coil data")
     if sim_domain == 'image':
         target = ifft2c_new(inputs.fixed.movedim(1, -1)).movedim(-1, 1)
         loss = 0.5 * (moving - target) ** 2
@@ -67,9 +72,11 @@ def similarity_loss(config, inputs):
         mm = (moving.pow(2).sum(1, keepdim=True) + 1e-12).sqrt()   # |recon|  [T,1,H,W]
         loss = 0.5 * (mm - tm) ** 2
     elif sim_domain == 'fourier_mag':
+        # |k-space| per coil, [T, C, (D,) H, W] (C = 1 single-coil): the channels are coil-major
+        # (real, imag) pairs, so the magnitude sums each coil's own pair only.
         recon_kspace = forw(moving)
-        rm = (recon_kspace.pow(2).sum(1, keepdim=True) + 1e-12).sqrt()   # |k-space| [T,1,H,W]
-        fm = (inputs.fixed.pow(2).sum(1, keepdim=True) + 1e-12).sqrt()   # |target|  [T,1,H,W]
+        rm = (recon_kspace.unflatten(1, (-1, 2)).pow(2).sum(2) + 1e-12).sqrt()
+        fm = (inputs.fixed.unflatten(1, (-1, 2)).pow(2).sum(2) + 1e-12).sqrt()
         loss = 0.5 * (rm - fm) ** 2
     else:
         loss = 0.5 * (forw(moving) - inputs.fixed) ** 2
@@ -197,7 +204,10 @@ def motion_comp_dc_loss(config, inputs, model_outputs):
     moving_mag = (moving_mag + 1e-12).sqrt()
     moved_mag = ST.apply(moving_mag[:-1])
     pred = moved_mag * moving[1:] / moving_mag[1:]
-    pred_kspace = fft2c_new(pred.movedim(1,-1)).movedim(-1,1) * forw.mask[1:]
+    # Frames 1..T-1 only: measure pred with those frames' coil maps (single-coil: unit maps)
+    # and mask. Maps shared by all frames (a leading dim of 1) broadcast as they are.
+    maps = forw.maps if forw.maps.shape[0] == 1 else forw.maps[1:]
+    pred_kspace = SenseFT(maps, forw.mask[1:])(pred)
     loss_fn = torch.nn.MSELoss(reduction='none')
     loss = loss_fn(pred_kspace, fixed[1:])
     return loss, None

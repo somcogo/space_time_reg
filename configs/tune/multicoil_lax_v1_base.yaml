@@ -1,0 +1,42 @@
+# Multi-coil (ESPIRiT maps) LAX re-tune of the motion / joint-loop weights, 2026-11-25. One study
+# per factor: multicoil_lax_v1_lax_f{4,8,10}.yaml extend this file; each holdout winner is also
+# re-evaluated at the other two factors (log/optuna/_multicoil_lax_v1_driver). Not a study itself.
+#
+# Data: the challenge's 10-coil LAX data with a SENSE model and per-frame ESPIRiT maps from the 24
+# ACS rows (as multicoil_v1 on SAX). Cases: regimes_v1_lax_f4.yaml's (16 tuning views: views 0, 1 of
+# P001 P002 P004 P005 P007 P008 P010 P018; 20 holdout views of 10 other patients).
+# What is tuned: lambda_rl2, lambda_grad_phi (motion), recon_lr and the velocity lr, log-uniformly
+# in a refine space (x/10 motion weights, x/4 recon_lr, x/3 lr). The centre is the single-coil LAX
+# pick regimes_v1_lax_f8 trial 23 (the three single-coil LAX winners were interchangeable across
+# AF4/8/10, followup_summary.md; cmr_tuned_v1 was below the init on LAX) for the motion weights
+# and recon_lr; the velocity lr stays centred at cmr_tuned_v1's (t23's 1.6e-5 / 3 would fall below
+# lr_min 1e-5, where the cosine schedule turns into a ramp up; the LAX winners spread over
+# 1.6e-5 .. 9e-5, lr is flat there). t23 itself is inside the range and enqueued.
+# What is fixed: the prior (lambda_recon per study at its multi-coil LAX init optimum,
+# log/initsweep/multicoil_lax_v1; recon_scale 3.55), so the nmAPG init is identical across trials.
+# The joint loop's prior strength goes as lambda_recon x recon_lr x epochs, so every single-coil
+# recon_lr (tuned at lambda 0.0404) is scaled by 0.0404 / lambda_recon.
+#   python -m stmr.tune launch configs/tune/multicoil_lax_v1_lax_f8.yaml --gpus ...
+extends: regimes_v1_lax_f4.yaml  # LAX tune / holdout views; lambdas_v1's run settings, pruner, identity control
+todo: base spec of the multicoil_lax_v1 studies; launch one of multicoil_lax_v1_lax_f*.yaml
+name: multicoil_lax_v1_base
+
+base_config: configs/cmr_tuned_v1.yaml
+space: refine
+n_trials: 24  # COMPLETE + RUNNING; 4 parameters, a good centre
+
+overrides:  # on top of cmr_tuned_v1 (+ lambdas_v1's adjoint false, cmr_raw, epochs 500, seed 0, ...)
+  mask: st
+  acs_lines: 24
+  recon_scale: 3.55
+  multicoil: true  # (view: lax comes with each case)
+  map_method: espirit
+  map_threshold: 0.0
+  espirit_kernel: 6
+  espirit_thresh: 0.02
+  espirit_crop: 0.0
+
+sampler:
+  name: tpe
+  n_startup_trials: 8  # random trials before TPE (the enqueued baselines count)
+  seed: 0

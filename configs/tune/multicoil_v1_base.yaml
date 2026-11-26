@@ -1,0 +1,61 @@
+# Multi-coil (ESPIRiT maps) re-tune of cmr_tuned_v1's motion / joint-loop weights, 2026-11-24.
+# One study per regime: multicoil_v1_sax_f4.yaml and multicoil_v1_sax_f8.yaml extend this file
+# (the SAX AF8 pick is re-evaluated at AF10 too: single-coil AF8 / AF10 winners were
+# interchangeable, log/optuna/_regimes_v1_driver/followup_summary.md). This base is not a study.
+#
+# Data: the challenge's 10-coil data with a SENSE model, per-frame ESPIRiT maps from the 24 ACS
+# rows (log/initsweep/multicoil_espirit_v1: +0.02..+0.05 official SSIM over the ACS / RSS maps in
+# the init, +0.07..+0.13 over single-coil).
+# What is tuned: lambda_rl2, lambda_grad_phi (motion), recon_lr and the velocity lr, log-uniformly
+# around cmr_tuned_v1 (refine space): x/10 for the motion weights, x/4 for recon_lr, x/3 for lr.
+# What is fixed: the prior (lambda_recon per study at its ESPIRiT init optimum, recon_scale 3.55),
+# so the nmAPG init is identical across trials. The joint loop's prior strength goes as
+# lambda_recon x recon_lr x epochs (lambda_recon sweep), so recon_lr is centred at
+# cmr_tuned_v1's value x (0.0404 / lambda_recon): the same product as cmr_tuned_v1.
+#
+# Cases: lambdas_v1's SAX tuning slices WITHOUT P012_s3, whose ESPIRiT init diverges at AF8/10
+# (official 0.73 at iteration 0 -> 0.20 at 300, cause open; summary.md of multicoil_espirit_v1);
+# a broken init in every trial would only add noise to the paired comparison. Holdout: lambdas_v1's
+# 20 slices.
+#   python -m stmr.tune launch configs/tune/multicoil_v1_sax_f8.yaml --gpus ...
+# Then: report -> reeval the top 3 + baselines on the holdout with --controls identity.
+extends: lambdas_v1.yaml  # holdout cases, run settings, pruner, identity control
+todo: base spec of the multicoil_v1 studies; launch one of multicoil_v1_sax_f*.yaml
+name: multicoil_v1_base
+
+base_config: configs/cmr_tuned_v1.yaml
+space: refine
+n_trials: 24  # COMPLETE + RUNNING; 4 parameters, a good centre
+
+overrides:  # on top of cmr_tuned_v1 (+ lambdas_v1's adjoint false, cmr_raw, epochs 500, seed 0, ...)
+  mask: st
+  acs_lines: 24
+  recon_scale: 3.55
+  multicoil: true
+  map_method: espirit
+  map_threshold: 0.0
+  espirit_kernel: 6
+  espirit_thresh: 0.02
+  espirit_crop: 0.0
+
+sampler:
+  name: tpe
+  n_startup_trials: 8  # random trials before TPE (the enqueued baselines count)
+  seed: 0
+
+tune_cases:  # lambdas_v1's, without P012_s3 (see the top)
+  - {dataset: cmr_P001, slices: [4]}
+  - {dataset: cmr_P002, slices: [5]}
+  - {dataset: cmr_P003, slices: [3]}
+  - {dataset: cmr_P004, slices: [3]}
+  - {dataset: cmr_P005, slices: [4]}
+  - {dataset: cmr_P007, slices: [4]}
+  - {dataset: cmr_P008, slices: [4]}
+  - {dataset: cmr_P010, slices: [3]}
+  - {dataset: cmr_P018, slices: [3]}
+  - {dataset: cmr_P021, slices: [4]}
+  - {dataset: cmr_P006, slices: [4]}
+  - {dataset: cmr_P009, slices: [3]}
+  - {dataset: cmr_P011, slices: [4]}
+  - {dataset: cmr_P013, slices: [4]}
+  - {dataset: cmr_P031, slices: [4]}

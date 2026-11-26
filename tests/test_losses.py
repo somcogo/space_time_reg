@@ -3,7 +3,7 @@ import torch
 
 from stmr.config import Config
 from stmr.data.data_load import fold_slices, unfold_slices
-from stmr.data.fft_utils import FastmriFT, FastmriIFT, MaskedFT
+from stmr.data.fft_utils import FastmriFT, SenseFT, SenseIFT
 from stmr.data.recon_init import get_functions, get_reg
 from stmr.losses.losses import (
     calculate_losses,
@@ -117,27 +117,37 @@ def test_data_fidelity_zero_when_recon_matches_measurements():
     assert loss.abs().max() < 1e-5
 
 
+@pytest.mark.parametrize("coils", [1, 3], ids=["single-coil", "multi-coil"])
 @pytest.mark.parametrize("init_reg_abs", [True, False])
 @pytest.mark.parametrize("n_slices", [1, 3])
-def test_joint_recon_loss_is_the_init_energy(init_reg_abs, n_slices):
+def test_joint_recon_loss_is_the_init_energy(init_reg_abs, n_slices, coils):
     # sim + recon_reg must be exactly the nmAPG init's energy (per 2D image) averaged over the
-    # T * D images, with the gradient the init's analytic path uses.
+    # T * D images, with the gradient the init's analytic path uses. coils=1: unit maps
+    # (complex 1); coils=3: random normalised maps per (frame, slice), packed into the init's y.
     config = Config(device="cpu", dataset="cmr_P001", time_points=2,
                     reg_variant="wcrr", recon_scale=3.0, lambda_recon=0.05,
                     init_reg_abs=init_reg_abs, init_grad="analytic").finalize()
     g = torch.Generator().manual_seed(0)
     shape = (2, 2, n_slices, 32, 48)
+    kshape = (2, 2 * coils, n_slices, 32, 48)
     x = 0.05 * torch.randn(*shape, generator=g)
-    mask = torch.zeros(*shape)
+    if coils == 1:
+        maps = torch.zeros(*kshape)
+        maps[:, 0] = 1
+    else:
+        z = torch.complex(torch.randn(2, coils, *shape[2:], generator=g),
+                          torch.randn(2, coils, *shape[2:], generator=g))
+        maps = torch.view_as_real(z / (z.abs() ** 2).sum(1, keepdim=True).sqrt()).movedim(-1, 2).flatten(1, 2)
+    mask = torch.zeros(*kshape)
     mask[..., ::3, :] = 1
-    kdata = mask * FastmriFT()(0.05 * torch.randn(*shape, generator=g))
+    kdata = mask * SenseFT(maps)(0.05 * torch.randn(*shape, generator=g))
     reg = get_reg(config)
-    *_, energy_and_grad = get_functions(config, reg, FastmriFT(), FastmriIFT())
-    # the init solves each (frame, slice) as a 2D batch item
-    energy, grad = energy_and_grad(fold_slices(x), fold_slices(torch.cat([kdata, mask], dim=1)))
+    *_, energy_and_grad = get_functions(config, reg, SenseFT(maps), SenseIFT(maps))
+    # the init solves each (frame, slice) as a 2D batch item, its mask and maps packed into y
+    energy, grad = energy_and_grad(fold_slices(x), fold_slices(torch.cat([kdata, mask, maps], dim=1)))
 
     moving = x.clone().requires_grad_(True)
-    inputs = Inputs(moving=moving, moving_inr=None, fixed=kdata, forward=MaskedFT(mask),
+    inputs = Inputs(moving=moving, moving_inr=None, fixed=kdata, forward=SenseFT(maps, mask),
                     phi_shape=get_phi_shape(shape[2:]))
     losses = {k: v for k, v in get_relevant_loss_names(config).items() if k in ("sim", "recon_reg")}
     loss_sum, _ = calculate_losses(config, inputs, None, None, losses, reg)

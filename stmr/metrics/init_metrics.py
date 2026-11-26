@@ -5,8 +5,10 @@ adopt any subset. That is what lets the full pipeline later cherry-pick these (e
 loss curves) without importing anything experiment-specific -- see stmr.metrics.init_logger
 for the nmAPG callback that composes them, and stmr.initsweep for the sweep that drives it.
 
-Shape convention throughout: complex images are [T, 2, H, W] (channel 1 = real/imag), k-space
-likewise; ``mask`` is the boolean/0-1 k-space sampling mask broadcastable to that shape.
+Shape convention throughout: complex images are [T, 2, H, W] (channel 1 = real/imag); k-space is
+[T, 2C, H, W], coil-major (C = 1 for single-coil); ``mask`` is the boolean/0-1 k-space sampling
+mask broadcastable to that shape. ``forw`` is the unmasked forward operator for the batch (for
+multi-coil a SenseFT with the folded maps); None = the plain centred FFT, i.e. single-coil.
 """
 
 from __future__ import annotations
@@ -21,8 +23,13 @@ from stmr.metrics.prep_visuals import prep_image_space_comp, prep_init_recon
 _EPS = 1e-12
 
 
-def _to_kspace(x: torch.Tensor) -> torch.Tensor:
-    return fft2c_new(x.movedim(1, -1)).movedim(-1, 1)
+def _to_kspace(x: torch.Tensor, forw=None) -> torch.Tensor:
+    return fft2c_new(x.movedim(1, -1)).movedim(-1, 1) if forw is None else forw(x)
+
+
+def _kspace_mag(k: torch.Tensor) -> torch.Tensor:
+    """|k| of [T, 2C, H, W] k-space as one [T, H, W] image: the RSS over coils (C = 1: |k|)."""
+    return (k ** 2).sum(dim=1).sqrt()
 
 
 def _mag(x: torch.Tensor) -> torch.Tensor:
@@ -42,7 +49,7 @@ def _sharpness(x: torch.Tensor) -> float:
 
 
 def init_scalar_metrics(x: torch.Tensor, stats: dict, fixed: torch.Tensor,
-                        mask: torch.Tensor) -> dict:
+                        mask: torch.Tensor, forw=None) -> dict:
     """Cheap per-iteration scalars (safe to compute every nmAPG iteration).
 
     ``stats`` is the dict nmAPG hands the callback (data_fit, reg, res, L, n_active).
@@ -51,7 +58,7 @@ def init_scalar_metrics(x: torch.Tensor, stats: dict, fixed: torch.Tensor,
     far the iterate has been pulled off the measurements, unmeasured_energy is how much the
     prior has invented in the k-space null space (zero when the prior is off).
     """
-    k = _to_kspace(x)
+    k = _to_kspace(x, forw)
     m = mask.to(dtype=k.dtype)
     measured_residual = float(((m * k - fixed) ** 2).sum())
     unmeasured_energy = float((((1.0 - m) * k) ** 2).sum())
@@ -91,17 +98,17 @@ def init_quality_metrics(x: torch.Tensor, gt_im: torch.Tensor) -> dict:
 
 
 def init_images(x: torch.Tensor, gt_im: torch.Tensor, fixed: torch.Tensor,
-                mask: torch.Tensor) -> dict:
+                mask: torch.Tensor, forw=None) -> dict:
     """TB image grids (HWC uint8). Logged on a cadence; tb_gif turns each tag into a GIF."""
     def _grid(t: torch.Tensor) -> torch.Tensor:
         return prep_init_recon(t.unsqueeze(1), is_complex=False)
 
-    k = _to_kspace(x)
+    k = _to_kspace(x, forw)
     m = mask.to(dtype=k.dtype)
     err = (_mag(x) - _mag(gt_im)).abs()
     # log-scaled so the (tiny) residual and the filled null space are both visible
-    k_resid = torch.log1p(_mag(m * k - fixed))
-    k_filled = torch.log1p(_mag((1.0 - m) * k))
+    k_resid = torch.log1p(_kspace_mag(m * k - fixed))
+    k_filled = torch.log1p(_kspace_mag((1.0 - m) * k))
     return {
         "imgs/recon": prep_init_recon(x),
         "imgs/recon_vs_gt": prep_image_space_comp(x, gt_im),

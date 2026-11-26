@@ -25,8 +25,12 @@ from stmr.utils.logging import log_metrics
 
 class InitTBLogger:
     def __init__(self, writer, gt_im: torch.Tensor, mask: torch.Tensor, fixed: torch.Tensor,
-                 config, log_every: int = 5, prefix: str = "init/", log_images: bool = True):
+                 config, log_every: int = 5, prefix: str = "init/", log_images: bool = True,
+                 forw=None):
+        # forw: the unmasked forward operator of the folded batch (multi-coil: SenseFT with the
+        # folded maps); None = the plain FFT (single-coil). nmAPG calls back with the full batch.
         self.writer = writer
+        self.forw = forw
         self.gt_im = gt_im
         self.mask = mask
         self.fixed = fixed
@@ -47,14 +51,14 @@ class InitTBLogger:
         step = i + 1
         with torch.no_grad():
             xd = x.detach()
-            metrics = init_scalar_metrics(xd, stats, self.fixed, self.mask)
+            metrics = init_scalar_metrics(xd, stats, self.fixed, self.mask, self.forw)
             imgs = None
             if step % self.log_every == 0:
                 metrics.update(init_quality_metrics(xd, self.gt_im))
                 if self.log_images:
                     imgs = {f"{self.prefix}{k}": v
                             for k, v in init_images(xd, self.gt_im, self.fixed,
-                                                    self.mask).items()}
+                                                    self.mask, self.forw).items()}
         self._record(step, metrics)
         # log_metrics gates images on config.debug or last_val; force them through when present.
         log_metrics(self.config, {f"{self.prefix}{k}": v for k, v in metrics.items()},

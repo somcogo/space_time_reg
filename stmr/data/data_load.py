@@ -70,7 +70,7 @@ def prepare_data(config: Config) -> PreparedData:
     # by the same factor). The magnitude, not |re|/|im|, so the scale does not depend on the image phase.
     if getattr(config, 'normalize_data', False):
         coil_imgs = ifft2c_new(gt_kspace_data.unflatten(1, (-1, 2)).movedim(2, -1))  # [T, C, D, H, W, 2]
-        gt_scale = fastmri.rss_complex(coil_imgs, dim=1).unsqueeze(1).max() # [T, 1, D, H, W]
+        gt_scale = fastmri.rss_complex(coil_imgs, dim=1).max()
         raw_kspace_data = raw_kspace_data / gt_scale
         gt_kspace_data = gt_kspace_data / gt_scale
 
@@ -137,7 +137,8 @@ def prepare_inputs(config: Config, logger: Logger, writer=None) -> tuple[Inputs,
             # Built here (not by the caller) because it needs gt_im/kspace_mask, which only
             # exist inside this function.
             from stmr.metrics.init_logger import InitTBLogger
-            callback = InitTBLogger(writer, gt_im_batched, kspace_mask_batched.to(config.device), fixed_batched, config)
+            callback = InitTBLogger(writer, gt_im_batched, kspace_mask_batched.to(config.device), fixed_batched, config,
+                                    forw=SenseFT(maps_batched).to(config.device))
         # init is an nn.Parameter; detach it, or nmAPG's in-place iterate updates build an
         # autograd graph that grows every iteration until the GPU runs out of memory.
         recon, _ = init_using_nmAPG(config, init_batched.detach(), packed_measurements, full_forw,

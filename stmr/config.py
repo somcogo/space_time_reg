@@ -55,7 +55,16 @@ class Config:
     #                        instead of the processed _norm file = it x a real scale per patient x
     #                        a per-frame sign; normalize_data removes the scale, the sign is invisible
     multicoil: bool = False
-    map_threshold: float = 0.05 # zero the map where the low-res RSS is below this fraction of its maximum
+    map_threshold: float = 0.0  # 'acs' maps: zero them where the low-res RSS is below this fraction
+    #                             of its max (0.05 caps the init at 0.77 official SSIM, multicoil_v1)
+    map_method: str = "acs"  # multi-coil sensitivity maps, per frame from the ACS rows: 'acs' low-res
+    #                          coil image / low-res RSS | 'espirit' per-pixel top eigenvector of the
+    #                          ACS kernel subspace (data_utils.estimate_maps_acs / _espirit)
+    espirit_kernel: int = 6  # 'espirit': size k of the k x k k-space window slid over the ACS block
+    espirit_thresh: float = 0.02  # 'espirit': keep the calibration matrix's singular vectors above
+    #                               this fraction of the largest singular value (signal subspace)
+    espirit_crop: float = 0.0  # 'espirit': zero the maps where the top eigenvalue is <= this (~1 in
+    #                            the body, ~0.3 in air); 0 keeps all, cf. map_threshold
     reverse_frames: bool = False  # load the frames in reverse time order (forward/backward motion check)
     voxel_spacing: list[float] | None = None # in mm, with order (d, h, w).
 

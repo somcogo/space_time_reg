@@ -77,6 +77,17 @@ def _cmr_load(config: argparse.Namespace) -> tuple:
         raise ValueError(f"view={view!r} reads the challenge .mat: needs a cmr_P* dataset with "
                          f"cmr_raw=true (got dataset={config.dataset!r}, "
                          f"cmr_raw={getattr(config, 'cmr_raw', False)})")
+    if use_multicoil:
+        # Multi-coil exists only in the challenge .mat (no processed file, no cmr_test2 variant).
+        if config.dataset == 'cmr_test2' or not getattr(config, 'cmr_raw', False):
+            raise ValueError(f"multicoil=true reads the challenge's multi-coil .mat: needs a cmr_P* "
+                             f"dataset with cmr_raw=true (got dataset={config.dataset!r}, "
+                             f"cmr_raw={getattr(config, 'cmr_raw', False)})")
+        # The coil maps are estimated from raw_kspace_data when the operators are built, before
+        # prepare_data adds the k-space noise to `fixed`: they would see noise-free ACS rows.
+        if (getattr(config, 'kspace_noise_sigma', 0.0) or 0.0) > 0:
+            raise ValueError("multicoil=true with kspace_noise_sigma > 0 is not supported: the coil "
+                             "maps would be estimated from the noise-free k-space")
     if config.dataset == 'cmr_test2':
         # Fully-sampled, unmasked "no k-space undersampling" mode used by the staged
         # ablation (stage S0-S2), on P001's slices and frames as the real cmr datasets.
@@ -117,7 +128,17 @@ def _cmr_operators(config: argparse.Namespace, kspace: torch.Tensor, mask: torch
         use_multicoil = getattr(config, "multicoil", False)
         if use_multicoil:
             H = kspace.shape[-2]
-            maps = estimate_maps_acs(kspace, _acs_rows(H, getattr(config, "acs_lines", 24)), getattr(config, "map_threshold", 0.05))
+            acs_rows = _acs_rows(H, getattr(config, "acs_lines", 24))
+            method = getattr(config, "map_method", "acs")
+            if method == "acs":
+                maps = estimate_maps_acs(kspace, acs_rows, getattr(config, "map_threshold", 0.0))
+            elif method == "espirit":
+                maps = estimate_maps_espirit(config, kspace, acs_rows, getattr(config, "espirit_kernel", 6),
+                                             getattr(config, "espirit_thresh", 0.02),
+                                             getattr(config, "espirit_crop", 0.0))
+            else:
+                raise ValueError(f"unknown map_method={method!r} for the multi-coil sensitivity maps: "
+                                 f"use 'acs' (low-res coil image / low-res RSS) or 'espirit'")
         else:
             maps = torch.zeros_like(kspace)
             maps[:, 0] = 1
@@ -169,6 +190,12 @@ def get_init(config: argparse.Namespace, raw_kspace_data: torch.Tensor, gt_im: t
         # k-t shared init: fill each unmeasured k-space entry with the average of the
         # frames that measured it (motion-free temporal sharing). Requires a time-varying
         # (kt) mask to be useful; with a static mask this reduces to the zero-filled adj.
+        if raw_kspace_data.shape[1] != 2:
+            # In the CMRxRecon multi-coil data some frames are sign-flipped and every virtual
+            # coil changes phase between frames, so averaging a coil's k-space over frames
+            # cancels and mixes signal instead of sharing it.
+            raise ValueError("init='ktavg' is single-coil only: it averages each coil's k-space "
+                             "over frames, which is invalid for the multi-coil data")
         counts = kspace_mask.sum(0, keepdim=True).clamp(min=1)
         avg = raw_kspace_data.sum(0, keepdim=True) / counts
         filled = torch.where(kspace_mask, raw_kspace_data, avg.expand_as(raw_kspace_data))
@@ -187,11 +214,74 @@ def estimate_maps_acs(kspace: torch.Tensor, acs_rows, threshold, eps=1e-8):
     only_acs_rows = only_acs_rows.unflatten(1, (-1, 2))
     coil_imgs = ifft2c_new(only_acs_rows.movedim(2, -1)).movedim(-1, 2)
     rss = (coil_imgs**2).sum(dim=(1,2), keepdim=True).sqrt()
-    maps = coil_imgs / (rss + eps)
+    maps = coil_imgs / (rss + rss.max() * eps)
     rssmax = rss.amax(dim=(-2, -1), keepdim=True)
     return (maps * (rss >= threshold * rssmax)).flatten(1, 2)
 
-    
+
+def estimate_maps_espirit(config, kspace, acs_rows, kernel=6, thresh=0.02, crop=0.0):
+    """kspace [T, 2C, D, H, W] measured; returns maps [T, 2C, D, H, W] with sum_c |S_c|^2 = 1."""
+    k = _to_cplx(kspace).to(config.device)                         # [T, D, C, H, W]
+    T, D, C, H, W = k.shape
+    rows = sorted(acs_rows)
+    ref = _to_cplx(estimate_maps_acs(kspace, acs_rows, 0.0)).to(config.device) # phase reference
+    maps = torch.zeros_like(k)
+    for t in range(T):
+        for d in range(D):
+            s, ev = _espirit_frame(k[t, d][:, rows, :], H, W, kernel, thresh)
+            phi = torch.angle(torch.einsum('chw,chw->hw', ref[t, d].conj(), s))
+            s = s * torch.exp(-1j * phi)
+            s = s * (ev > crop)
+            maps[t, d] = s
+    # computed on config.device, returned on the k-space's device like the other map methods
+    # (prepare_data applies the full operators to CPU k-space)
+    return _from_cplx(maps).to(kspace.device)
+
+
+def _espirit_frame(calib: torch.Tensor, H: int, W: int, kernel=6, thresh=0.02):
+    """calib [C, n_acs, W] complex (one frame/slice's ACS block)
+    -> maps [C, H, W] complex (unit norm per pixel), top eigenvalue [H, W]."""
+    C, k = calib.shape[0], kernel
+
+    # 1. calibration matrix: every k x k window, all coils, flattened to one row
+    blocks = calib.unfold(-2, k, 1).unfold(-2, k, 1)      # [C, nb_y, nb_x, k, k]
+    A = blocks.permute(1, 2, 0, 3, 4).flatten(2, 4).flatten(0, 1)
+
+    # 2. SVD; keep the signal subspace
+    _, S, Vh = torch.linalg.svd(A, full_matrices=False)
+    kernels = Vh[S > thresh * S.max()].reshape(-1, C, k, k)
+
+    # 3. G(r) = (H*W / k^2) * sum_j u_j(r) u_j(r)^H
+    G = torch.zeros(H, W, C, C, dtype=calib.dtype, device=calib.device)
+    for chunk in kernels.split(16):                       # chunks keep u at ~100 MB
+        padded = chunk.new_zeros((chunk.shape[0], C, H, W))
+        padded[..., :k,:k] = chunk
+        u = _ifft2c(padded)                               # [n_chunk, C, H, W]
+        G += torch.einsum('nchw,ndhw->hwcd', u, u.conj())
+    G *= H * W / k**2
+
+    # 4. per-pixel top eigenvector (eigh sorts eigenvalues ascending)
+    evals, evecs = torch.linalg.eigh(G)                   # [H, W, C], [H, W, C, C]
+    return evecs[..., :, -1].permute(2, 0, 1), evals[..., -1]
+
+
+def _ifft2c(x: torch.Tensor) -> torch.Tensor:
+    """Centred orthonormal 2D inverse FFT on complex tensors (= fastmri's ifft2c_new)."""
+    x = torch.fft.ifftshift(x, dim=(-2, -1))
+    x = torch.fft.ifft2(x, norm="ortho")
+    return torch.fft.fftshift(x, dim=(-2, -1))
+
+
+def _to_cplx(k: torch.Tensor) -> torch.Tensor:
+    """[T, 2C, D, H, W] real -> [T, D, C, H, W] complex."""
+    return torch.view_as_complex(k.unflatten(1, (-1, 2)).movedim(2, -1).contiguous()).movedim(1, 2)
+
+
+def _from_cplx(s: torch.Tensor) -> torch.Tensor:
+    """[T, D, C, H, W] complex -> [T, 2C, D, H, W] real."""
+    return torch.view_as_real(s.movedim(2, 1)).movedim(-1, 2).flatten(1, 2)
+
+
 def _acs_rows(h: int, acs: int) -> set[int]:
     """The `acs` fully-sampled centre rows (auto-calibration lines) around k = 0, which is row h//2.
     acs=24 is rows h//2-12 .. h//2+11, the challenge's ACS block."""

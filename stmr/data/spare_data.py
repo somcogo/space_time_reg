@@ -171,7 +171,10 @@ def get_data(config: argparse.Namespace) -> tuple[torch.Tensor, torch.Tensor, to
     return raw_sino, gt_sino, mask
 
 
-def get_operators(config: argparse.Namespace, mask: torch.Tensor) -> tuple[nn.Module, ...]:
+def get_operators(config: argparse.Namespace, kspace: torch.Tensor,
+                  mask: torch.Tensor) -> tuple[nn.Module, ...]:
+    # kspace (the measured sinogram) is unused: the DatasetSpec.operators signature passes it
+    # for the MRI family, whose multi-coil operators estimate coil maps from it.
     _, src_iso, src_det, det_spacing, dense_angles = _geometry_for_config(config)
     det_size = 512
     det_dist = src_det - src_iso

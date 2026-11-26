@@ -1,0 +1,22 @@
+# Multi-coil SAX AF4 (ESPIRiT): cmr_tuned_v1's motion / joint-loop weights re-tuned (see
+# multicoil_v1_base.yaml). Prior lambda_recon 0.0404 = cmr_tuned_v1's = the ESPIRiT init optimum
+# at AF4 (multicoil_espirit_v1: 0.005 / 0.01 / 0.02 / 0.16 all lower official SSIM, 15-16/16),
+# so the centre is cmr_tuned_v1 itself.
+#   python -m stmr.tune launch configs/tune/multicoil_v1_sax_f4.yaml --gpus ...
+extends: multicoil_v1_base.yaml
+name: multicoil_v1_sax_f4
+overrides:
+  factor: 4
+  lambda_recon: 0.04038271188215603
+space_args:
+  factor: 4.0
+  factors: {lambda_rl2: 10.0, lambda_grad_phi: 10.0, lr: 3.0}
+  center:  # cmr_tuned_v1 (refine_v1 trial 36)
+    lr: 3.7751978772519825e-05
+    recon_lr: 1.2801604738914387e-03
+    lambda_rl2: 1229.1480606146047
+    lambda_grad_phi: 0.09199881376946972
+enqueue:
+  - name: tuned_v1  # cmr_tuned_v1 as it is (= the centre)
+    params: {lr: 3.7751978772519825e-05, recon_lr: 1.2801604738914387e-03,
+             lambda_rl2: 1229.1480606146047, lambda_grad_phi: 0.09199881376946972}

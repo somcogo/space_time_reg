@@ -238,19 +238,34 @@ def image_metrics(x, gt) -> dict[str, float]:
     }
 
 
+def zero_filled(fixed):
+    """The zero-filled recon of measured k-space [T, 2C, D, H, W] as a [T, 2, D, H, W] image.
+
+    Single-coil (C = 1): the inverse FFT. Multi-coil: the RSS of the per-coil zero-filled images
+    (the standard multi-coil baseline, no coil maps needed), as (RSS, 0) so its magnitude is the RSS.
+    """
+    import fastmri
+    import torch
+
+    from stmr.data.fft_utils import FastmriIFT, ifft2c_new
+
+    if fixed.shape[1] == 2:
+        return FastmriIFT()(fixed)
+    rss = fastmri.rss_complex(ifft2c_new(fixed.unflatten(1, (-1, 2)).movedim(2, -1)), dim=1)
+    return torch.stack([rss, torch.zeros_like(rss)], dim=1)
+
+
 def score_res(res_path: str) -> dict[str, Any]:
     """Metrics of the final (best-loss), init and zero-filled recons in a res.pt, plus run health."""
     import numpy as np
     import torch
-
-    from stmr.data.fft_utils import FastmriIFT
 
     d = torch.load(res_path, map_location="cpu", weights_only=False)
     gt = d["gt_im"].float()
     recons = {
         "final": d["moving"].float(),
         "init": d["recon_init"].float(),
-        "zf": FastmriIFT()(d["fixed"].float()),  # fixed: measured k-space, zero-filled
+        "zf": zero_filled(d["fixed"].float()),  # fixed: measured k-space, zero-filled
     }
     out: dict[str, Any] = {}
     for tag, x in recons.items():
