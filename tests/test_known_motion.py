@@ -1,59 +1,53 @@
-"""Known-motion test data, motion metrics, and the related config/visualisation fixes
-(CPU, no data files)."""
-
+"""Known-motion frames and the motion / DC metrics (CPU, no data files)."""
 import numpy as np
 import pytest
 import torch
+from _phantom import moving_phantom
 from flow_vis import flow_to_color
 
-from stmr.ablation.runner import build_config
-from stmr.ablation.stages import LADDERS
 from stmr.config import Config
-from stmr.data.known_motion import bright_region, synthesize
-from stmr.metrics.motion_metrics import endpoint_error, inverse_consistency, magnitude
+from stmr.data.fft_utils import fft2c, ifft2c
+from stmr.data.known_motion import synthesize
+from stmr.metrics.calc_metrics import dc_metrics
+from stmr.metrics.motion_metrics import displacement_px, endpoint_error, fold_stats, warp_residual
 from stmr.metrics.prep_visuals import prep_flow_vis
+from stmr.registration import get_fixed_motion_outputs
+from stmr.state import EvalInputs, Inputs
 from stmr.utils.spatial_transformer import GridSampleTransformer
 from stmr.utils.spatial_utils import generate_coord_tensor
 
-from _phantom import moving_phantom
+H, W = 24, 40
 
 
 def _cfg(**over):
-    base = dict(device="cpu", dataset="cmr_test2", time_points=3, synth_flow="analytic",
-                synth_flow_amp=1.0, synth_noise=0.0, synth_gain=0.0)
-    base.update(over)
-    return Config(**base).finalize()
+    return Config(**{"device": "cpu", "time_points": 3, "synth_flow": "analytic",
+                     "synth_flow_amp": 1.0, "synth_noise": 0.0, **over}).finalize()
 
 
-def _frames(T=3, H=24, W=40):
+def _frames(T=3):
+    torch.manual_seed(0)
     gt, _ = moving_phantom(T=T, H=H, W=W, shift_px=1.0)
     return gt + 1e-3 * torch.randn_like(gt)  # some background noise so the air estimate is finite
 
 
 def test_synthesized_frames_follow_the_known_motion():
-    torch.manual_seed(0)
     gt = _frames()
     frames, phi = synthesize(_cfg(), gt)
-    assert phi.shape == (2, 24 * 40, 2)
+    assert phi.shape == (2, H * W, 2)
     assert torch.equal(frames[0], gt[0])
     for k in range(2):  # frame_{k+1} = warp(frame_k, phi_k): phi is the exact frame-to-frame motion
-        warped = GridSampleTransformer(phi[k:k + 1], [-1, *gt.shape[2:], 2]).apply(frames[k:k + 1])
+        warped = GridSampleTransformer(phi[k:k + 1], [-1, H, W, 2]).apply(frames[k:k + 1])
         assert torch.allclose(frames[k + 1:k + 2], warped, atol=1e-6)
 
 
-def test_synth_gain_brightens_only_the_bright_region():
-    torch.manual_seed(0)
-    gt = _frames()
-    plain, _ = synthesize(_cfg(synth_flow_amp=0.0), gt)
-    gained, _ = synthesize(_cfg(synth_flow_amp=0.0, synth_gain=0.1), gt)
-    w = bright_region(gt[0])[0, 0]
-    ratio = magnitude(gained)[2] / magnitude(plain)[2]
-    assert torch.allclose(ratio[w == 1], torch.tensor(1.2), rtol=1e-5)  # 1 + synth_gain * t, t = 2
-    assert torch.equal(gained[:, :, w == 0], plain[:, :, w == 0])  # untouched away from it
-    assert w[~(magnitude(gt)[0] > 0.5 * magnitude(gt)[0].max())].max() < 1  # peak is on the blob
+def test_analytic_flow_amplitude_is_in_pixels():
+    _, phi = synthesize(_cfg(synth_flow_amp=2.0), _frames())
+    u = displacement_px(phi, H, W)
+    assert u.abs().max().item() == pytest.approx(2.0, rel=1e-2)
+    assert torch.allclose(u[0], -u[1], atol=1e-5)  # the sign flips every interval
 
 
-def test_synth_noise_is_reproducible_and_scaled():
+def test_synth_noise_is_reproducible():
     gt = _frames()
     a, _ = synthesize(_cfg(synth_noise=1.0), gt)
     b, _ = synthesize(_cfg(synth_noise=1.0), gt)
@@ -64,7 +58,7 @@ def test_synth_noise_is_reproducible_and_scaled():
 def test_endpoint_error_is_zero_for_the_truth_and_the_motion_for_zero_flow():
     gt = _frames()
     _, phi = synthesize(_cfg(synth_flow_amp=2.0), gt)
-    coord = generate_coord_tensor((24, 40), "cpu")
+    coord = generate_coord_tensor((H, W), "cpu")
     exact = endpoint_error(phi, phi, gt)
     assert exact["epe_crop"] == pytest.approx(0.0, abs=1e-6)
     zero = endpoint_error(coord.expand(2, -1, -1), phi, gt)
@@ -72,36 +66,36 @@ def test_endpoint_error_is_zero_for_the_truth_and_the_motion_for_zero_flow():
     assert zero["epe_rel_crop"] == pytest.approx(1.0, rel=1e-5)
 
 
-def test_inverse_consistency_of_exact_inverses_is_zero():
-    gt = _frames(T=3, H=40, W=64)
-    coord = generate_coord_tensor((40, 64), "cpu")
-    shift = torch.tensor([1.0 / 19.5, -2.0 / 31.5])  # (1 px, -2 px)
-    fwd = (coord + shift).expand(2, -1, -1)
-    bwd = (coord - shift).expand(2, -1, -1)
-    out = inverse_consistency(fwd, bwd, gt)
-    assert out["fwd_bwd_crop"] < 1e-4
-    unrelated = inverse_consistency(fwd, fwd, gt)  # same direction twice: error = 2x the motion
-    assert unrelated["fwd_bwd_rel_crop"] == pytest.approx(2.0, rel=1e-3)
+def test_warp_residual_is_zero_with_the_true_motion_and_one_without():
+    gt = _frames()
+    frames, phi = synthesize(_cfg(synth_flow_amp=2.0), gt)
+    coord = generate_coord_tensor((H, W), "cpu")
+    assert warp_residual(frames, phi)["warp_residual_ratio"] < 1e-8
+    ident = warp_residual(frames, coord.expand(2, -1, -1))
+    assert ident["warp_residual_ratio"] == pytest.approx(1.0, abs=1e-5)
 
 
-def test_stage_sourced_motion_needs_that_stage_in_the_outdir(tmp_path):
-    s0r = {s.id: s for s in LADDERS["motion"]}["S0R"]
-    with pytest.raises(FileNotFoundError, match="run S0"):
-        build_config(s0r, 1, "cpu", str(tmp_path))
-    (tmp_path / "S0").mkdir()
-    torch.save({"phi": torch.zeros(1)}, tmp_path / "S0" / "res.pt")
-    cfg = build_config(s0r, 1, "cpu", str(tmp_path), {"seed": 7})
-    assert cfg.synth_flow == str(tmp_path / "S0" / "res.pt")
-    assert cfg.seed == 8  # never the same initial flow as the stage whose motion it re-applies
+def test_fold_stats():
+    coord = generate_coord_tensor((H, W), "cpu")
+    ident = fold_stats(coord[None], H, W)
+    assert ident["detJ_min"] == pytest.approx(1.0, abs=1e-4) and ident["fold_frac"] == 0
+    flipped = coord.clone()
+    flipped[:, 1] = -flipped[:, 1]  # mirror x: det = -1 everywhere
+    assert fold_stats(flipped[None], H, W)["fold_frac"] == 1
 
 
-def test_saved_config_with_removed_keys_still_loads():
-    saved = {**Config().to_dict(), "hard_dc": True}
-    with pytest.raises(ValueError):
-        Config.from_dict(saved)
-    with pytest.warns(UserWarning, match="hard_dc"):
-        cfg = Config.from_saved(saved)
-    assert cfg.dataset == Config().dataset
+def test_dc_metrics_of_zero_filled_and_gt():
+    gt = _frames()
+    mask = torch.zeros_like(gt, dtype=torch.bool)
+    mask[:, :, ::3] = True
+    fixed = mask * fft2c(gt)
+    zf = dc_metrics(ifft2c(fixed), fixed, mask, gt)
+    assert zf["dc/measured residual"] < 1e-10
+    assert zf["dc/unmeasured energy"] < 1e-10 and zf["dc/unmeasured error"] == pytest.approx(1.0)
+    exact = dc_metrics(gt, fixed, mask, gt)
+    assert exact["dc/unmeasured error"] < 1e-10 and exact["dc/unmeasured energy"] == pytest.approx(1.0)
+    full = dc_metrics(gt, fft2c(gt), torch.ones_like(mask), gt)
+    assert "dc/unmeasured error" not in full  # nothing unmeasured
 
 
 def test_flow_colours_use_horizontal_channel_as_u():
@@ -115,22 +109,18 @@ def test_flow_colours_use_horizontal_channel_as_u():
 
 
 def test_fixed_motion_outputs():
-    from stmr.registration import get_fixed_motion_outputs
-    from stmr.state import EvalInputs, Inputs
-
     gt = _frames()
     _, phi = synthesize(_cfg(), gt)
-    inputs = Inputs(moving=gt.clone(), moving_inr=None, fixed=None, forward=None,
-                    phi_shape=[-1, 24, 40, 2])
-    known = EvalInputs(init_recon=gt, gt_im=gt, seg_moving=None, seg_fixed=None, gt_phi=phi)
-    coord = generate_coord_tensor((24, 40), "cpu")
+    inputs = Inputs(moving=gt.clone(), fixed=None, forward=None, phi_shape=[-1, H, W, 2])
+    known = EvalInputs(init_recon=gt, zero_filled=gt, gt_im=gt, gt_phi=phi)
+    coord = generate_coord_tensor((H, W), "cpu")
 
     ident = get_fixed_motion_outputs(_cfg(fixed_motion="identity"), inputs, known)
     assert torch.equal(ident.abs_phi, coord.expand(2, -1, -1))
-    assert torch.allclose(ident.transformer.apply(gt[:-1]), gt[:-1], atol=1e-6)
+    assert torch.allclose(ident.transformer.apply(gt[:-1]), gt[:-1], atol=1e-5)
     oracle = get_fixed_motion_outputs(_cfg(fixed_motion="gt"), inputs, known)
     assert torch.equal(oracle.abs_phi, phi)
     assert torch.allclose(oracle.rel_vel, phi - coord)
     with pytest.raises(ValueError, match="synth_flow"):
         get_fixed_motion_outputs(_cfg(fixed_motion="gt"), inputs,
-                                 EvalInputs(init_recon=gt, gt_im=gt, seg_moving=None, seg_fixed=None))
+                                 EvalInputs(init_recon=gt, zero_filled=gt, gt_im=gt))

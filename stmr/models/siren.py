@@ -1,9 +1,8 @@
-"""SIREN velocity networks.
+"""SIREN velocity network.
 
-A ``Siren`` is a single sine-activated MLP (originally from IDIR,
-https://github.com/MIAGroupUT/IDIR). ``GroupedSiren`` evaluates ``groups`` independent
-SIRENs in parallel over a leading batch dimension, giving one stationary velocity field
-per time interval (the non-stationary ensemble described in the theory).
+A SIREN is a sine-activated MLP (originally from IDIR, https://github.com/MIAGroupUT/IDIR).
+``GroupedSiren`` evaluates ``groups`` independent SIRENs in parallel over a leading batch
+dimension, giving one stationary velocity field per frame interval: v_t(x), t = 0 .. T-2.
 """
 
 import math
@@ -14,52 +13,10 @@ from torch import nn
 
 
 def init_last_layer(weight, bias, std):
-    # Near-zero initial velocity. std > 0: weights ~ N(0, std^2), e.g. std 1e-6 gives ~1e-3 px of
-    # initial motion while the weights stay random. std = 0: the original U(+-1/600), whose random
-    # field already moves ~1 px on average (SIREN features are O(1), so the output is ~weight scale).
-    if std > 0:
-        weight.normal_(0, std)
-    else:
-        val = 1 / 600
-        weight.uniform_(-val, val)
+    # Near-zero initial velocity: weights ~ N(0, std^2), e.g. std 1e-6 gives ~1e-3 px of initial
+    # motion while the weights stay random (SIREN features are O(1), so the output ~ weight scale).
+    weight.normal_(0, std)
     bias.zero_()
-
-
-class Siren(nn.Module):
-    """Dense MLP with sine activations.
-
-    Args:
-        layers: node counts per layer, e.g. ``[2, 256, 256, 2]``.
-        weight_init: use the SIREN weight initialisation.
-        last_init_zero: initialise the last layer to output near-zero velocity.
-        omega: frequency scaling inside the activation.
-        last_init_std: with last_init_zero, std of a normal last-layer init (0: U(+-1/600)).
-    """
-
-    def __init__(self, layers, weight_init=True, last_init_zero=False, omega=30, last_init_std=0.0):
-        super().__init__()
-        self.n_layers = len(layers) - 1
-        self.omega = omega
-
-        modules = []
-        for i in range(self.n_layers):
-            layer = nn.Linear(layers[i], layers[i + 1])
-            if weight_init:
-                with torch.no_grad():
-                    if i == 0:
-                        layer.weight.uniform_(-1 / layers[i], 1 / layers[i])
-                    elif i == self.n_layers - 1 and last_init_zero:
-                        init_last_layer(layer.weight, layer.bias, last_init_std)
-                    else:
-                        bound = np.sqrt(6 / layers[i]) / self.omega
-                        layer.weight.uniform_(-bound, bound)
-            modules.append(layer)
-        self.layers = nn.Sequential(*modules)
-
-    def forward(self, t, x):
-        for layer in self.layers[:-1]:
-            x = torch.sin(self.omega * layer(x))
-        return self.layers[-1](x)
 
 
 class GroupedLinear(nn.Module):
@@ -96,16 +53,13 @@ class GroupedSiren(nn.Module):
     """``groups`` independent SIRENs evaluated in parallel over the batch dimension.
 
     Args:
-        groups: number of independent SIRENs (one per time interval).
+        groups: number of independent SIRENs (one per frame interval).
         layers: layer sizes, e.g. ``[2, 256, 256, 2]``.
-        weight_init: use the SIREN weight initialisation.
-        last_init_zero: initialise the last layer to output near-zero velocity.
         omega: frequency scaling inside the activation.
-        last_init_std: with last_init_zero, std of a normal last-layer init (0: U(+-1/600)).
+        last_init_std: std of the normal last-layer init (near-zero initial velocity).
     """
 
-    def __init__(self, groups, layers, weight_init=True, last_init_zero=False, omega=30,
-                 last_init_std=0.0):
+    def __init__(self, groups, layers, omega=30, last_init_std=1e-6):
         super().__init__()
         self.groups = groups
         self.n_layers = len(layers) - 1
@@ -115,19 +69,25 @@ class GroupedSiren(nn.Module):
         for i in range(self.n_layers):
             in_dim, out_dim = layers[i], layers[i + 1]
             layer = GroupedLinear(groups, in_dim, out_dim)
-            if weight_init:
-                with torch.no_grad():
-                    if i == 0:
-                        layer.weight.uniform_(-1 / in_dim, 1 / in_dim)
-                    elif i == self.n_layers - 1 and last_init_zero:
-                        init_last_layer(layer.weight, layer.bias, last_init_std)
-                    else:
-                        bound = np.sqrt(6 / in_dim) / self.omega
-                        layer.weight.uniform_(-bound, bound)
+            with torch.no_grad():
+                if i == 0:
+                    layer.weight.uniform_(-1 / in_dim, 1 / in_dim)
+                elif i == self.n_layers - 1:
+                    init_last_layer(layer.weight, layer.bias, last_init_std)
+                else:
+                    bound = np.sqrt(6 / in_dim) / self.omega
+                    layer.weight.uniform_(-bound, bound)
             self.layers.append(layer)
 
     def forward(self, t, x):
-        # x: (groups, N, input_dim)
+        # x: (groups, N, input_dim); t is ignored (stationary within each interval)
         for layer in self.layers[:-1]:
             x = torch.sin(layer(x, self.omega))
         return self.layers[-1](x)
+
+
+def build_velocity_net(config) -> GroupedSiren:
+    """One 2 -> siren_dim x siren_depth -> 2 SIREN per frame interval (time_points - 1)."""
+    layers = [2] + config.siren_depth * [config.siren_dim] + [2]
+    return GroupedSiren(groups=config.time_points - 1, layers=layers, omega=config.siren_omega,
+                        last_init_std=config.last_init_std)

@@ -140,7 +140,8 @@ class WCRR(nn.Module):
             except torch.cuda.OutOfMemoryError:
                 raise
             except Exception as err:  # e.g. no working triton: eager computes the same
-                warnings.warn(f"torch.compile of the WCRR potential failed, using eager: {err!r}")
+                warnings.warn(f"torch.compile of the WCRR potential failed, using eager: {err!r}",
+                              stacklevel=2)
                 self._pointwise = self._potential
         return self._potential(z, get_energy, get_grad)
 

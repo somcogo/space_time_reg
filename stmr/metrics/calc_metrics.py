@@ -1,131 +1,119 @@
-from argparse import Namespace
+"""Metrics (scalars) and TensorBoard image grids, at the start (zero-filled + nmAPG init) and on
+the metric epochs of the joint stage."""
 
+import torch
 from torch import nn
 
+from stmr.data.fft_utils import fft2c
 from stmr.metrics.metric_utils import (
     add_cmr_eval_metrics,
-    add_dices,
-    add_grad_stats,
     add_gt_error,
     add_losses,
-    add_vel_stats,
-    reduce_dim,
-    reshape_phi_and_vel,
+    add_velocity_norms,
 )
+from stmr.metrics.motion_metrics import endpoint_error, fold_stats, warp_residual
 from stmr.metrics.prep_visuals import (
-    add_loss_specific_imgs,
     prep_flow_vis,
     prep_grid_def_vis,
     prep_image_space_comp,
-    prep_imdiff_energy_vis,
-    prep_init_recon,
+    prep_map_vis,
     prep_moved_img_vis,
-    prep_seg_vis,
+    prep_recon,
     prep_sim_meas_vis,
     prep_vel_vis,
 )
+from stmr.utils.spatial_utils import generate_coord_tensor
 
 
-def calc_init_metrics(config: Namespace, eval_inputs) -> list[dict]:
-    init_recon = eval_inputs.init_recon
+def dc_metrics(x: torch.Tensor, fixed: torch.Tensor, mask: torch.Tensor, gt_im: torch.Tensor,
+               prefix: str = 'dc') -> dict:
+    """Data consistency of x [T, 2, H, W] against the measurements, and how well it recovers the
+    k-space that was NOT measured:
+      measured residual    ||M F x - y||^2 / ||y||^2           (0 = fits the data exactly)
+      unmeasured energy    ||(1-M) F x||^2 / ||(1-M) F gt||^2  (what x puts in the missing rows,
+                                                              relative to the truth; zero-filled 0)
+      unmeasured error     ||(1-M)(F x - F gt)||^2 / ||(1-M) F gt||^2
+                                                             (zero-filled = 1, < 1 = the missing
+                                                              k-space is partly recovered)
+    The unmeasured ones are skipped for a fully sampled mask."""
+    m = mask.to(x)
+    kx, kgt = fft2c(x), fft2c(gt_im.to(x))
+    out = {f'{prefix}/measured residual': (((m * kx - fixed) ** 2).sum() / (fixed ** 2).sum()).item()}
+    missing = (((1 - m) * kgt) ** 2).sum()
+    if missing > 0:
+        out[f'{prefix}/unmeasured energy'] = ((((1 - m) * kx) ** 2).sum() / missing).item()
+        out[f'{prefix}/unmeasured error'] = ((((1 - m) * (kx - kgt)) ** 2).sum() / missing).item()
+    return out
+
+
+def calc_init_metrics(inputs, eval_inputs) -> tuple[dict, dict]:
+    """Logged at step 0: the init under the same tags as the joint stage's recon (so the curves
+    start at the init), and the zero-filled baseline under 'zero-filled *'."""
+    gt, mask = eval_inputs.gt_im, inputs.forward.mask
+    metrics = add_cmr_eval_metrics(eval_inputs.init_recon, gt, {})
+    add_cmr_eval_metrics(eval_inputs.zero_filled, gt, metrics, prefix='zero-filled')
+    metrics.update(dc_metrics(eval_inputs.init_recon, inputs.fixed, mask, gt))
+    metrics.update(dc_metrics(eval_inputs.zero_filled, inputs.fixed, mask, gt, prefix='zero-filled dc'))
+    imgs = {'imgs/init_recon': prep_recon(eval_inputs.init_recon),
+            'imgs/zero_filled': prep_recon(eval_inputs.zero_filled)}
+    return metrics, imgs
+
+
+def motion_metrics(moving: torch.Tensor, eval_inputs, abs_phi: torch.Tensor) -> dict:
+    H, W = moving.shape[-2:]
+    phi = abs_phi.detach()
+    out = {f'motion/{k}': v for k, v in fold_stats(phi, H, W).items()}
+    out.update({f'motion/recon {k}': v for k, v in warp_residual(moving.detach(), phi).items()})
+    out.update({f'motion/gt {k}': v for k, v in warp_residual(eval_inputs.gt_im, phi).items()})
+    if eval_inputs.gt_phi is not None:
+        epe = endpoint_error(phi, eval_inputs.gt_phi, eval_inputs.gt_im)
+        out.update({f'known motion/{k}': v for k, v in epe.items()})
+    return out
+
+
+def calculate_metrics(config, func: nn.Module, inputs, eval_inputs, model_outputs, loss_outputs,
+                      extended_log: bool = False) -> tuple[dict, dict | None]:
+    losses = loss_outputs.losses
+    moving = inputs.moving.detach()
     gt_im = eval_inputs.gt_im
-    is_complex = 'cmr' in config.dataset or 'heart' in config.dataset
-    metrics = {}
-    if is_complex:
-        metrics = add_cmr_eval_metrics(init_recon, gt_im, metrics)
-    init_rec = init_recon[:, :, init_recon.shape[2] // 2]
-    imgs_to_save = {'imgs/init_recon':prep_init_recon(init_rec, is_complex)}
-    return metrics, imgs_to_save
+    H, W = moving.shape[-2:]
 
-def calculate_metrics(config: Namespace, func: nn.Module, inputs, eval_inputs, model_outputs, loss_outputs, extended_log=False):
-    rel_vel, abs_phi, ST = model_outputs.rel_vel, model_outputs.abs_phi, model_outputs.transformer
-    losses, moved_im = loss_outputs.losses, loss_outputs.moved_imspace
-    fixed = inputs.fixed
-    moving = inputs.moving.detach().cpu()
-    init_recon, gt_im, seg_moving, seg_fixed = (eval_inputs.init_recon, eval_inputs.gt_im,
-                                                eval_inputs.seg_moving, eval_inputs.seg_fixed)
-    abs_phi, rel_phi, rel_vel = reshape_phi_and_vel(abs_phi, rel_vel, inputs.phi_shape)
+    metrics = add_losses(losses, {})
+    add_cmr_eval_metrics(moving, gt_im, metrics)
+    add_gt_error(moving.cpu(), gt_im, eval_inputs.init_recon, metrics)
+    metrics.update(dc_metrics(moving, inputs.fixed, inputs.forward.mask, gt_im))
+    metrics.update(motion_metrics(moving, eval_inputs, model_outputs.abs_phi))
 
-    metrics = {}
-    metrics = add_losses(losses, metrics)
-    if 'cmr' in config.dataset or 'heart' in config.dataset:
-        metrics = add_cmr_eval_metrics(moving, gt_im, metrics)
-        metrics = add_gt_error(moving, gt_im, init_recon, rel_vel, metrics)
-    if extended_log:
-        metrics = add_grad_stats(func, metrics)
-        metrics = add_vel_stats(rel_vel, metrics)
-        metrics, pred_segs = add_dices(config, seg_fixed, seg_moving, ST, metrics)
+    rel_vel = None
+    if model_outputs.rel_vel is not None:
+        rel_vel = model_outputs.rel_vel.detach().cpu().reshape(-1, H, W, 2)
+        add_velocity_norms(rel_vel, metrics)
 
-        reduce = len(inputs.phi_shape) == 5
-        slice_ndx = fixed.shape[2] // 2 # 0 if there is only one slice
-        fixed, moved_im, moving, gt_im, rel_phi, rel_vel, seg_fixed, pred_segs, abs_phi, sim_loss, imdiff_loss = reduce_dim(fixed, moved_im, moving, gt_im, rel_phi, rel_vel, seg_fixed, pred_segs, abs_phi, losses, reduce, slice_ndx)
+    if not extended_log:
+        return metrics, None
 
-        flow_col = prep_flow_vis(rel_phi)
-        sim_grid, log_sim_grid = prep_sim_meas_vis(sim_loss)
-        def_grid = prep_grid_def_vis(abs_phi[-1])
-
-        imgs_to_save = {
-            'flows/flow':flow_col,
-            'energies/sim_loss':sim_grid,
-            'energies/log_sim_loss':log_sim_grid,
-            'grid_deform/grid_def_last_step':def_grid
-        }
-
-        # The warped-image panels need a moved image, which only the imdiff loss produces.
-        # When that loss is off (lambda_rl2 == 0) skip them; the recon itself is still
-        # shown via imgs/comp_imspace below.
-        if moved_im is not None:
-            reg_last, reg_all, reg_imspace, moving_im = prep_moved_img_vis(moved_im, moving, config)
-            imgs_to_save['imgs/reg_last'] = reg_last
-            imgs_to_save['imgs/reg_all'] = reg_all
-            imgs_to_save['imgs/reg_imspace'] = reg_imspace
-            imgs_to_save['imgs/moving'] = moving_im
-
-        if imdiff_loss is not None:
-            imdiff_grid = prep_imdiff_energy_vis(imdiff_loss)
-            imgs_to_save['energies/im_diff_loss'] = imdiff_grid
-
-        if 'cmr' in config.dataset or config.dataset == 'toy_square':
-            image_space_comp = prep_image_space_comp(moving, gt_im)
-            imgs_to_save['imgs/comp_imspace'] = image_space_comp
-
-        if rel_vel is not None:
-            vel_color, vel_norm = prep_vel_vis(rel_vel)
-            imgs_to_save['flows/vel_col'] = vel_color
-            imgs_to_save['flows/vel_norm'] = vel_norm
-
-        if seg_fixed is not None:
-            seg_last, seg_all = prep_seg_vis(seg_fixed, pred_segs)
-            imgs_to_save['segmentations/seg_last'] = seg_last
-            imgs_to_save['segmentations/seg_all'] = seg_all
-
-        imgs_to_save = add_loss_specific_imgs(imgs_to_save, losses, reduce_dim=reduce, slice_ndx=slice_ndx)
-    else:
-        imgs_to_save = None
-
-    return metrics, imgs_to_save
-
-def get_relevant_loss_names(config):
-    # Only losses with a strictly positive weight are computed: a zero-weight term
-    # contributes nothing to loss_sum but still builds its full autograd graph every
-    # epoch, which is pure wasted compute (and memory). Each term is gated by its own
-    # lambda. 'sim' is always kept: it is the data-fidelity term and its per-pixel map is
-    # required by the metrics/visualisation path (reduce_dim, prep_sim_meas_vis).
-    is_cmr = 'cmr' in config.dataset
-    candidates = [
-        ('grad_phi', 'Grad phi (Dphi - Id)', config.lambda_grad_phi, True),
-        ('detJ',     'Det(Dphi) - 1',        config.lambda_detJ, True),
-        ('logdetJ',  'log det(Dphi)',        config.lambda_logdetJ, True),
-        ('grd',      'Vel gradient',         config.lambda_grd,  True),
-        ('lap',      'Vel Laplacian',        config.lambda_lap,  True),
-        ('recon_reg', 'Reconstruction reg',  config.lambda_recon, is_cmr),
-        ('mcdc',     'Motion comp DC',       config.lambda_mcdc, is_cmr),
-        ('imdiff',   'Image space diff',     config.lambda_rl2,  True),
-    ]
-
-    losses = {'sim': {'name': 'Similarity loss', 'lambda': config.lambda_st, 'time': 0.}}
-    for key, name, lam, enabled in candidates:
-        if enabled and lam > 0:
-            losses[key] = {'name': name, 'lambda': lam, 'time': 0.}
-
-    return losses
+    if func is not None and next(func.parameters()).grad is not None:
+        grads = torch.stack([p.grad.norm() for p in func.parameters()])
+        metrics['grad_stats/mean_grad'] = grads.mean()
+        metrics['grad_stats/max_grad'] = grads.max()
+    abs_phi = model_outputs.abs_phi.detach().cpu()
+    rel_phi = (abs_phi - generate_coord_tensor((H, W), 'cpu')).reshape(-1, H, W, 2)
+    sim_grid, log_sim_grid = prep_sim_meas_vis(losses['sim']['loss'].cpu())
+    imgs = {
+        'flows/flow': prep_flow_vis(rel_phi),
+        'energies/sim_loss': sim_grid,
+        'energies/log_sim_loss': log_sim_grid,
+        'grid_deform/grid_def_last_step': prep_grid_def_vis(abs_phi.reshape(-1, H, W, 2)[-1]),
+        'imgs/comp_imspace': prep_image_space_comp(moving, gt_im),
+    }
+    if loss_outputs.moved_imspace is not None:  # only the imdiff loss warps an image
+        reg_last, reg_all, reg_imspace, moving_im = prep_moved_img_vis(loss_outputs.moved_imspace, moving)
+        imgs.update({'imgs/reg_last': reg_last, 'imgs/reg_all': reg_all,
+                     'imgs/reg_imspace': reg_imspace, 'imgs/moving': moving_im})
+    if 'imdiff' in losses:
+        imgs['energies/im_diff_loss'] = prep_map_vis(losses['imdiff']['loss'].cpu())
+    if 'grad_phi' in losses:
+        imgs['vel_J_det/grad_phi'] = prep_map_vis(losses['grad_phi']['loss'].cpu())
+    if rel_vel is not None:
+        imgs['flows/vel_col'], imgs['flows/vel_norm'] = prep_vel_vis(rel_vel)
+    return metrics, imgs

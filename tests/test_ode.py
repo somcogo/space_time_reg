@@ -5,43 +5,52 @@ from stmr.config import Config
 from stmr.registration import get_model_outputs
 from stmr.utils.spatial_utils import generate_coord_tensor
 
+PHI_SHAPE = [-1, 8, 10, 2]
+
 
 class _ConstVelocity(nn.Module):
-    """Velocity field that is a spatial constant (needs a param for odeint_adjoint)."""
-
     def __init__(self, c):
         super().__init__()
-        self.c = nn.Parameter(torch.tensor(c), requires_grad=True)
+        self.c = nn.Parameter(torch.tensor(c))
 
     def forward(self, t, x):
         return self.c.expand_as(x)
 
 
-def _config():
-    return Config(device="cpu", dataset="cmr_P001", time_points=3, solver="euler",
-                  step_size=0.1, use_nreps=False).finalize()
+class _LinearVelocity(nn.Module):
+    """v(x) = a * x per component: the exact flow over unit time is x * exp(a)."""
+
+    def __init__(self, a):
+        super().__init__()
+        self.a = nn.Parameter(torch.tensor(a))
+
+    def forward(self, t, x):
+        return self.a * x
 
 
-PHI_SHAPE = [-1, 8, 8, 2]  # one 8x8 slice
+def _config(step_size=0.1):
+    return Config(device="cpu", time_points=3, solver="euler", step_size=step_size).finalize()
 
 
 def test_zero_velocity_flow_is_identity():
-    config = _config()
-    coord = generate_coord_tensor((8, 8), "cpu")
-    coord.requires_grad = True
-    func = _ConstVelocity([0.0, 0.0])
-    abs_phi = get_model_outputs(config, func, coord, PHI_SHAPE).abs_phi
-    # flow of a zero field leaves the identity grid unchanged
-    expected = coord.expand((config.time_points - 1, -1, -1))
-    assert torch.allclose(abs_phi, expected, atol=1e-5)
+    coord = generate_coord_tensor((8, 10), "cpu")
+    abs_phi = get_model_outputs(_config(), _ConstVelocity([0.0, 0.0]), coord, PHI_SHAPE).abs_phi
+    assert torch.equal(abs_phi, coord.expand(2, -1, -1))
 
 
-def test_constant_velocity_translates_grid():
-    config = _config()
-    coord = generate_coord_tensor((8, 8), "cpu")
-    coord.requires_grad = True
+def test_constant_velocity_translates_grid_by_v():
+    coord = generate_coord_tensor((8, 10), "cpu")
     shift = [0.1, -0.2]
-    func = _ConstVelocity(shift)
-    abs_phi = get_model_outputs(config, func, coord, PHI_SHAPE).abs_phi
-    expected = coord.expand((config.time_points - 1, -1, -1)) + torch.tensor(shift)
-    assert torch.allclose(abs_phi, expected, atol=1e-5)
+    abs_phi = get_model_outputs(_config(), _ConstVelocity(shift), coord, PHI_SHAPE).abs_phi
+    assert torch.allclose(abs_phi, coord.expand(2, -1, -1) + torch.tensor(shift), atol=1e-6)
+
+
+def test_flow_integrates_over_unit_time():
+    # Euler with step h on x' = a x gives x (1 + a h)^(1/h) -> x exp(a): a check that the solve
+    # spans t in [0, 1] with the configured step, and that the velocity is evaluated along the path.
+    coord = generate_coord_tensor((8, 10), "cpu", dtype=torch.float64)
+    a = 0.3
+    for h in (0.5, 0.1):
+        phi = get_model_outputs(_config(step_size=h), _LinearVelocity(a).double(), coord,
+                                PHI_SHAPE).abs_phi
+        assert torch.allclose(phi, coord * (1 + a * h) ** round(1 / h), atol=1e-12)

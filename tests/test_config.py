@@ -1,7 +1,6 @@
-
 import pytest
 
-from stmr.config import Config
+from stmr.config import Config, parse_cli
 
 
 def test_unsigned_exponent_is_coerced_to_float(tmp_path):
@@ -9,8 +8,7 @@ def test_unsigned_exponent_is_coerced_to_float(tmp_path):
     cfg_file = tmp_path / "c.yaml"
     cfg_file.write_text("lambda_rl2: 1.0e4\nrecon_scale: 6\n")
     config = Config.from_yaml(cfg_file)
-    assert isinstance(config.lambda_rl2, float)
-    assert config.lambda_rl2 == 1.0e4
+    assert isinstance(config.lambda_rl2, float) and config.lambda_rl2 == 1.0e4
     assert isinstance(config.recon_scale, float)
 
 
@@ -19,34 +17,26 @@ def test_unknown_key_raises():
         Config.from_dict({"not_a_real_field": 1})
 
 
-def test_finalize_normalises_coupled_fields():
-    config = Config(recon_scale=0, step_size=0, interval=0, epochs=50).finalize()
-    assert config.recon_scale is None
-    assert config.step_size is None
-    assert config.interval == 50
+def test_default_yaml_parses():
+    config = Config.from_yaml("configs/cmr_tuned_v1.yaml").finalize()
+    assert (config.siren_depth, config.siren_dim, config.siren_omega) == (5, 128, 35)
+    assert config.mask == "st" and config.factor == 4 and config.slice == 0
+    assert config.lambda_rl2 == pytest.approx(1229.1480606146047)
 
 
-def test_soft_con_yaml_parses():
-    config = Config.from_yaml("configs/cmr_soft_con.yaml").finalize()
-    assert config.func_name == "groupsiren"
-    assert config.lambda_rl2 == pytest.approx(1e2)
+def test_cli_overrides():
+    c = parse_cli(["--config", "configs/cmr_tuned_v1.yaml", "--set", "mask=full", "epochs=7",
+                   "init_only=true", "synth_flow=analytic", "fixed_motion=gt"])
+    assert (c.mask, c.epochs, c.init_only, c.synth_flow, c.fixed_motion) == (
+        "full", 7, True, "analytic", "gt")
 
 
-def test_view_and_mask_fields_are_validated():
-    assert Config().finalize().view == "sax"
-    assert Config(view="lax", slices=[1]).finalize().view == "lax"
-    with pytest.raises(ValueError, match="view must be"):
-        Config(view="2ch").finalize()
-    # LAX slices are separate views: no stack, checked before the voxel_spacing requirement
-    with pytest.raises(ValueError, match="separate long-axis views"):
-        Config(view="lax", slices=[0, 1]).finalize()
-    with pytest.raises(ValueError, match="acs_lines"):
-        Config(acs_lines=-1).finalize()
-    with pytest.raises(ValueError, match="vd_sigma"):
-        Config(vd_sigma=0).finalize()
-
-
-def test_new_data_fields_parse_from_cli():
-    from stmr.config import parse_cli
-    c = parse_cli(["--set", "view=lax", "acs_lines=16", "mask=kt_vd", "mask_seed=5", "vd_sigma=0.15"])
-    assert (c.view, c.acs_lines, c.mask, c.mask_seed, c.vd_sigma) == ("lax", 16, "kt_vd", 5, 0.15)
+@pytest.mark.parametrize("kw, match", [
+    (dict(mask="kt"), "mask"),
+    (dict(fixed_motion="zero"), "fixed_motion"),
+    (dict(fixed_motion="gt"), "synth_flow"),
+    (dict(time_points=1), "2 frames"),
+])
+def test_finalize_rejects(kw, match):
+    with pytest.raises(ValueError, match=match):
+        Config(**kw).finalize()

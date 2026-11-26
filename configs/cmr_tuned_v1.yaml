@@ -21,64 +21,43 @@ device: cuda
 seed: 0
 
 # data / mask
-cmr_raw: true  # the challenge's own single-coil .mat (all tuning ran on it)
 time_points: 12
 start_frame: 0
-slices: [0]
+slice: 0
 factor: 4
 mask: st
 normalize_data: true
 
 # initial reconstruction (nmAPG)
-use_nmapg: true
 recon_epochs: 300
-init_lr: 1.0e-2
-init_loss: l2
-init_grad: analytic
 tol: 0.0
-init_reg_abs: false
 
 # reconstruction regularizer
-reg: learned
-reg_variant: crr
 reg_alpha: 1.0
 reg_beta: 3.0
 recon_scale: 3.55
 
 # velocity network (stage B; arch_v1: depth 8-10 adds crop PSNR, not official SSIM -- see the top)
-func_name: groupsiren
 siren_depth: 5
 siren_dim: 128  # 256 ties at 1.7x the time; 32 is the worst
 siren_omega: 35  # 30-45 a plateau; <= 20 worse
-last_init_zero: true
 last_init_std: 1.0e-6  # last layer ~ N(0, std^2): random, ~1e-3 px initial motion
 
 # ODE solver
 solver: euler
 step_size: 0.5  # 1.0 close; 0.25 / 0.1 worse and 2-5x slower
-adjoint: false  # 2D: direct backprop is stable and faster (the adjoint can diverge)
-atol: 1.0e-8
-rtol: 1.0e-6
 
 # optimisation
 epochs: 500  # official SSIM saturates at 500 with these lrs (see the top)
 lr: 3.7751978772519825e-05  # velocity net (stage C; bigger nets want a lower lr)
 recon_lr: 1.2801604738914387e-03
-lr_schedule: "cosine"
 lr_min: 1.0e-5
 recon_eps: 8.333333e-6
 weight_decay: 0
-learn_recon: true
-interval: 0
-motion_warmup: 0
-use_nreps: false
 
 # losses
 lambda_st: 1.0
 lambda_grad_phi: 0.09199881376946972
-lambda_grd: 0
-lambda_lap: 0
-lambda_logdetJ: 0.0  # off in every good stage A trial
 lambda_recon: 0.04038271188215603  # also the prior's weight in the nmAPG init: 0.04 also improves the init (+0.002 SSIM vs 0.1)
 lambda_rl2: 1229.1480606146047
 

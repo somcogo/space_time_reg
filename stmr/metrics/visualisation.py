@@ -1,22 +1,23 @@
+"""Summary pdfs of a finished run: images, deformation, losses and velocity per frame."""
+
 import os
-from argparse import Namespace
 
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 import numpy as np
 import torch
-from fastmri import complex_abs
 from flow_vis import flow_to_color
 from matplotlib.axes import Axes
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.image import AxesImage
 
+from stmr.data.data_utils import magnitude
 from stmr.utils.spatial_utils import generate_coord_tensor
 
 from .prep_visuals import draw_deformed_grid
 
 
-def prep_vis_summary_pdf(config: Namespace,
+def prep_vis_summary_pdf(config,
                          gt: torch.Tensor,
                          init_recon: torch.Tensor,
                          final_recon: torch.Tensor,
@@ -30,9 +31,9 @@ def prep_vis_summary_pdf(config: Namespace,
     losses_pdf_path = os.path.join(pdf_dir_path, 'losses.pdf')
     vel_pdf_path = os.path.join(pdf_dir_path, 'velocity.pdf')
     T, C, H, W = gt.shape
-    gt = prep_tensor(config, gt)
-    init = prep_tensor(config, init_recon)
-    final = prep_tensor(config, final_recon)
+    gt = prep_tensor(gt)
+    init = prep_tensor(init_recon)
+    final = prep_tensor(final_recon)
     gt, init, final = norm_arrays(gt, init, final)
     abs_phi = prep_phi(abs_phi, gt)
     rel_vel = prep_vel(rel_vel, gt)
@@ -77,12 +78,9 @@ def use_imshow_on_axes(axes: Axes, image: np.ndarray, axis_off: bool, title: str
     if use_cbar:
         add_cbar(plt_img, fontsize * 2 // 3, ticks)
 
-def prep_tensor(config: Namespace, tensor: torch.Tensor) -> np.ndarray:
-    if 'cmr' in config.dataset or config.dataset == 'heart_gt_ft_abs':
-        out = complex_abs(tensor.detach().cpu().movedim(1, -1)).numpy()
-    else:
-        out = tensor.squeeze(1).detach().cpu().numpy()
-    return out
+def prep_tensor(tensor: torch.Tensor) -> np.ndarray:
+    """[T, 2, H, W] complex -> [T, H, W] magnitude."""
+    return magnitude(tensor.detach().cpu()).numpy()
 
 def norm_arrays(gt: np.ndarray, init: np.ndarray, final: np.ndarray):
     mx = gt.max()

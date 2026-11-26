@@ -1,7 +1,0 @@
-# SAX AF4 reference spec for the regimes_v1 follow-ups (cross-factor transfer of the SAX AF8/10
-# picks). Not a study: AF4's own tuning is cmr_tuned_v1 (lambdas/siren/refine_v1).
-extends: regimes_v1_base.yaml
-name: regimes_v1_sax_f4
-todo: reference spec only (run_case targets); do not launch
-overrides:
-  factor: 4

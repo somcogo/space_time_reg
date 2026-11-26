@@ -1,54 +1,54 @@
+"""Joint optimisation of the recon x [T, 2, H, W] and the velocity net.
+
+Each epoch: phi_t = ODE flow of the identity grid under v_t over t in [0, 1] (one GroupedSiren
+group per frame interval), the losses on (x, phi), one Adam step on both.
+"""
+
 import copy
-import time
 from logging import Logger
 
 import numpy as np
 import torch
 from torch import nn
 from torch.utils.tensorboard import SummaryWriter
-from torchdiffeq import odeint, odeint_adjoint
+from torchdiffeq import odeint
 
 from stmr.config import Config
-from stmr.data.data_utils import get_dataset_capabilities
-from stmr.data.recon_init import get_reg
-from stmr.losses.losses import calculate_losses
-from stmr.metrics.calc_metrics import calculate_metrics, get_relevant_loss_names
+from stmr.losses.losses import calculate_losses, get_loss_specs
+from stmr.losses.recon_reg import get_recon_regularizer
+from stmr.metrics.calc_metrics import calculate_metrics
 from stmr.state import EvalInputs, Inputs, LossOutputs, ModelOutputs, RegistrationResult
 from stmr.utils.logging import log_metrics
-from stmr.utils.spatial_transformer import get_spatial_transformer
-from stmr.utils.spatial_utils import generate_coord_tensor, get_relative_vel
+from stmr.utils.spatial_transformer import GridSampleTransformer
+from stmr.utils.spatial_utils import generate_coord_tensor
 
 
-def _rel_vel(config: Config, func: nn.Module, coord_tensor: torch.Tensor) -> torch.Tensor:
-    time_points = torch.tensor([0., 1.], device=config.device)
-    init_value = coord_tensor.expand((config.time_points - 1, -1, -1))
-    return get_relative_vel(config, func, init_value, time_points, keep_batch_dim=True)
+def velocity(func: nn.Module, coord_tensor: torch.Tensor, n_intervals: int) -> torch.Tensor:
+    """v_t on the identity grid, [T-1, N, 2] (the net ignores its time argument)."""
+    return func(torch.tensor(1.), coord_tensor.expand((n_intervals, -1, -1)))
 
 
 def get_model_outputs(config: Config, func: nn.Module, coord_tensor: torch.Tensor,
-                      phi_shape: list, rel_vel_mode: str | None = 'grad') -> ModelOutputs:
-    """rel_vel_mode: 'grad' (a loss differentiates rel_vel: grd / lap), 'nograd' (metrics and
-    visuals only) or None (not needed this epoch: an extra SIREN pass saved)."""
+                      phi_shape: list, with_vel: bool = False) -> ModelOutputs:
+    """phi_t = x + int_0^1 v_t(phi_t(s)) ds from phi_t(0) = x (the identity grid), solved with a
+    fixed-step `config.solver` and backpropagated through directly. with_vel: also v_t on the
+    identity grid (no grad; for metrics and visuals)."""
+    n = config.time_points - 1
     time_points = torch.tensor([0., 1.], device=config.device)
-    init_value = coord_tensor.expand((config.time_points - 1, -1, -1))
-
+    init_value = coord_tensor.expand((n, -1, -1))
     rel_vel = None
-    if rel_vel_mode == 'grad':
-        rel_vel = _rel_vel(config, func, coord_tensor)
-    elif rel_vel_mode == 'nograd':
+    if with_vel:
         with torch.no_grad():
-            rel_vel = _rel_vel(config, func, coord_tensor)
-    solve = odeint_adjoint if config.adjoint else odeint
-    abs_phi = solve(func, init_value, time_points, method=config.solver, atol=config.atol,
-                    rtol=config.rtol, options={'step_size': config.step_size})
-    abs_phi = abs_phi[1]  # ignore abs_phi[0], which is just init_value anyway
-    ST = get_spatial_transformer(abs_phi, phi_shape, config)
-    return ModelOutputs(rel_vel=rel_vel, abs_phi=abs_phi, transformer=ST)
+            rel_vel = velocity(func, coord_tensor, n)
+    abs_phi = odeint(func, init_value, time_points, method=config.solver,
+                     options={'step_size': config.step_size})[1]  # [0] is init_value
+    return ModelOutputs(rel_vel=rel_vel, abs_phi=abs_phi,
+                        transformer=GridSampleTransformer(abs_phi, phi_shape))
 
 
 def get_fixed_motion_outputs(config: Config, inputs: Inputs, eval_inputs: EvalInputs) -> ModelOutputs:
-    """Motion held fixed instead of learned (oracle and control runs): the known motion of
-    synthetic frames ('gt'), no motion ('identity'), or the phi saved in a res.pt."""
+    """Motion held fixed instead of learned (controls): no motion ('identity') or the known
+    motion of the synthetic frames ('gt')."""
     T = inputs.moving.shape[0]
     coord = generate_coord_tensor(inputs.phi_shape[1:-1], config.device)
     if config.fixed_motion == 'identity':
@@ -58,48 +58,33 @@ def get_fixed_motion_outputs(config: Config, inputs: Inputs, eval_inputs: EvalIn
             raise ValueError("fixed_motion='gt' needs frames with a known motion (set synth_flow)")
         abs_phi = eval_inputs.gt_phi.to(config.device)
     else:
-        abs_phi = torch.load(config.fixed_motion, map_location=config.device,
-                             weights_only=False)['phi'][:T - 1]
+        raise ValueError(f"Unknown fixed_motion {config.fixed_motion!r}")
     abs_phi = abs_phi.to(inputs.moving.dtype)
     # The metrics/visuals expect a velocity; for a fixed motion the displacement stands in.
-    ST = get_spatial_transformer(abs_phi, inputs.phi_shape, config)
-    return ModelOutputs(rel_vel=abs_phi - coord, abs_phi=abs_phi, transformer=ST)
+    return ModelOutputs(rel_vel=abs_phi - coord, abs_phi=abs_phi,
+                        transformer=GridSampleTransformer(abs_phi, inputs.phi_shape))
 
 
 def velocity_lr_factor(config: Config, step: int) -> float:
-    """Multiplier on config.lr for optimizer step `step` (0-based): linear warm-up over
-    lr_warmup steps, then constant or cosine-decayed to lr_min by the last epoch."""
-    if step < config.lr_warmup:
-        return (step + 1) / config.lr_warmup
-    if config.lr_schedule == 'const':
-        return 1.0
-    if config.lr_schedule == 'cosine':
-        progress = (step - config.lr_warmup) / max(1, config.epochs - 1 - config.lr_warmup)
-        lr = config.lr_min + 0.5 * (config.lr - config.lr_min) * (1 + np.cos(np.pi * progress))
-        return lr / config.lr
-    raise ValueError(f"Unknown lr_schedule {config.lr_schedule!r}")
+    """Multiplier on config.lr for optimizer step `step` (0-based): cosine from lr to lr_min at
+    the last epoch."""
+    progress = step / max(1, config.epochs - 1)
+    lr = config.lr_min + 0.5 * (config.lr - config.lr_min) * (1 + np.cos(np.pi * progress))
+    return lr / config.lr
 
 
 def registration(config: Config, writer: SummaryWriter, logger: Logger, inputs: Inputs,
                  eval_inputs: EvalInputs, func: nn.Module) -> RegistrationResult:
     moving = inputs.moving
     optimizer = torch.optim.Adam(func.parameters(), lr=config.lr, weight_decay=config.weight_decay)
-    if get_dataset_capabilities(config).joint_recon and not config.template_warp_recon:
-        optimizer.add_param_group({'params': moving, 'lr': config.recon_lr,
-                                   'weight_decay': 0., 'eps': config.recon_eps})
+    optimizer.add_param_group({'params': moving, 'lr': config.recon_lr,
+                               'weight_decay': 0., 'eps': config.recon_eps})
     # Only the velocity net (group 0) is scheduled: the recon is in an early-stopping regime
     # where the result tracks recon_lr * epochs, so decaying it would change the recon.
     scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, [lambda step: velocity_lr_factor(config, step)]
-        + [lambda step: 1.0] * (len(optimizer.param_groups) - 1))
+        optimizer, [lambda step: velocity_lr_factor(config, step), lambda step: 1.0])
+    moving.requires_grad_(True)
 
-    # Template-warp recon: no learned image. Each epoch the recon is a differentiable warp of
-    # the fully-sampled GT template (frame 0); only the motion net is optimised (above).
-    template = eval_inputs.gt_im[:1].detach() if config.template_warp_recon else None
-
-    moving.requires_grad_(config.learn_recon)
-    logger.info(f'Set require_grad for recon to {moving.requires_grad}')
-    
     coord_tensor = generate_coord_tensor(inputs.phi_shape[1:-1], config.device)
 
     # Fixed motion: built once and reused every epoch; the motion net gets no gradient.
@@ -108,110 +93,49 @@ def registration(config: Config, writer: SummaryWriter, logger: Logger, inputs: 
         fixed_outputs = get_fixed_motion_outputs(config, inputs, eval_inputs)
         logger.info(f'Motion fixed ({config.fixed_motion!r}), not learned')
 
-    # Fully-sampled frozen template: pin the first `template_frames` recon frames to GT. Their
-    # gradients are zeroed every step below so Adam never moves them off GT.
-    n_template = config.template_frames
-    if n_template > 0:
-        with torch.no_grad():
-            moving[:n_template].copy_(eval_inputs.gt_im[:n_template])
-        logger.info(f'Froze first {n_template} recon frame(s) at GT (fully-sampled template)')
-
+    losses_to_calc = get_loss_specs(config)
+    recon_regularizer = get_recon_regularizer(config) if 'recon_reg' in losses_to_calc else None
     best_loss = 1e8
-    time_stamps = np.zeros((7, config.epochs))
-    time_stamps[6, 0] = time.time()
-    losses_to_calc = get_relevant_loss_names(config)
-    vel_losses = {'grd', 'lap'} & set(losses_to_calc)  # the only losses that use rel_vel
-    # Built once (it's a frozen, pretrained net) instead of re-loading it from disk every
-    # epoch inside calculate_losses.
-    recon_regularizer = get_reg(config) if 'recon_reg' in losses_to_calc else None
     all_metrics = []
 
-
     for epoch in range(1, config.epochs + 1):
-        if config.motion_warmup > 0 and epoch in (1, config.motion_warmup + 1):
-            in_warmup = epoch == 1
-            moving.requires_grad_(False if in_warmup else config.learn_recon)
-            logger.info(
-                f'Motion warm-up: recon frozen until epoch {config.motion_warmup}' if in_warmup
-                else f'Motion warm-up over: set require_grad for recon to '
-                     f'{moving.requires_grad} at epoch {epoch}')
-        # interval == epochs means alternation is disabled; the guard also keeps the
-        # final epoch from accidentally freezing func (epochs % (2*epochs) == epochs).
-        if config.interval < config.epochs:
-            if epoch % (2 * config.interval) == config.interval:
-                moving.requires_grad_(True)
-                for param in func.parameters():
-                    param.requires_grad = False
-                logger.info(f'Set require_grad for recon to {moving.requires_grad} and for '
-                            f'func to {param.requires_grad} at epoch {epoch}')
-            elif epoch % (2 * config.interval) == 0 or epoch == 1:
-                moving.requires_grad_(False)
-                for param in func.parameters():
-                    param.requires_grad = True
-                logger.info(f'Set require_grad for recon to {moving.requires_grad} and for '
-                            f'func to {param.requires_grad} at epoch {epoch}')
-
-        log_epoch = epoch % config.log_cadence == 0
         metric_epoch = epoch == 1 or epoch % config.metric_cadence == 0 or epoch == config.epochs
         optimizer.zero_grad()
 
-        time_stamps[0, epoch - 1] = time.time()
-        # rel_vel feeds only the grd / lap losses and the metrics; the best state's is rebuilt
-        # from its weights after the loop.
-        rel_vel_mode = 'grad' if vel_losses else ('nograd' if metric_epoch else None)
         model_outputs = (fixed_outputs if fixed_outputs is not None
                          else get_model_outputs(config, func, coord_tensor, inputs.phi_shape,
-                                                rel_vel_mode))
-
-        if config.template_warp_recon:
-            # recon_t = warp(template, phi_{0->t}); recon_0 = template. Differentiable in phi,
-            # so the k-space data term drives the motion net directly (no free recon).
-            G = model_outputs.abs_phi.shape[0]
-            warped = model_outputs.transformer.apply(
-                template.expand(G, *template.shape[1:]).contiguous())
-            inputs.moving = torch.cat([template, warped], dim=0)
-
-        time_stamps[1, epoch - 1] = time.time()
-        loss_sum, loss_outputs = calculate_losses(config, inputs, model_outputs, coord_tensor,
+                                                with_vel=metric_epoch))
+        loss_sum, loss_outputs = calculate_losses(inputs, model_outputs, coord_tensor,
                                                   losses_to_calc, recon_regularizer)
-
-        time_stamps[2, epoch - 1] = time.time()
         loss_sum.backward()
 
-        if n_template > 0 and moving.grad is not None:
-            moving.grad[:n_template].zero_()
-
-        # Snapshot before optimizer.step() mutates moving/func, so the saved state is
-        # exactly the one loss_sum was computed on.
-        if loss_sum <= best_loss and epoch > config.schedule[-1]:
+        # Snapshot before optimizer.step() mutates moving/func, so the saved state is exactly
+        # the one loss_sum was computed on. Epoch 1 is never kept (the untrained motion).
+        if loss_sum <= best_loss and epoch > 1:
             best_loss = loss_sum.detach()
             best_model_out = ModelOutputs(
                 model_outputs.rel_vel.clone() if model_outputs.rel_vel is not None else None,
-                model_outputs.abs_phi.clone(), None)
+                model_outputs.abs_phi.detach().clone(), None)
             best_loss_out = LossOutputs(
                 copy.deepcopy(loss_outputs.losses),
                 loss_outputs.moved_imspace.clone() if loss_outputs.moved_imspace is not None else None)
-            best_moving = inputs.moving.detach().clone()
+            best_moving = moving.detach().clone()
             best_st_dict = copy.deepcopy(func.state_dict())
             best_epoch = epoch
-            coords = coord_tensor
 
-        time_stamps[3, epoch - 1] = time.time()
         velocity_lr = optimizer.param_groups[0]['lr']
         optimizer.step()
         scheduler.step()
 
-        time_stamps[4, epoch - 1] = time.time()
-        with torch.no_grad():
-            if metric_epoch:
-                extended_log = (epoch % 25 == 0 or epoch == 1 or loss_sum < best_loss) and config.debug
+        if metric_epoch:
+            with torch.no_grad():
+                extended_log = config.debug and (epoch % 25 == 0 or epoch == 1)
                 metrics, imgs_to_save = calculate_metrics(config, func, inputs, eval_inputs,
                                                           model_outputs, loss_outputs, extended_log)
                 log_metrics(config, metrics, writer, epoch, imgs_to_save)
                 writer.add_scalar('optim/velocity lr', velocity_lr, epoch)
-                # Reduce the per-pixel 'loss' maps to per-frame sums on CPU before archiving:
-                # keeping the full GPU maps in all_metrics leaks GPU memory linearly in epochs
-                # and OOMs multi-thousand-epoch runs. The summary pdf only uses per-frame sums.
+                # Per-frame sums on CPU only: keeping the per-pixel GPU maps leaks GPU memory
+                # linearly in epochs. The summary pdf only uses per-frame sums.
                 slim_losses = {name: {**{k: v for k, v in d.items() if k != 'loss'},
                                       'loss': (d['loss'].sum(dim=tuple(range(1, d['loss'].dim())))
                                                if d['loss'].dim() > 1 else d['loss']).cpu()}
@@ -219,29 +143,18 @@ def registration(config: Config, writer: SummaryWriter, logger: Logger, inputs: 
                 all_metrics.append({'epoch': epoch, 'metrics': copy.deepcopy(metrics),
                                     'losses': slim_losses})
 
-        time_stamps[5, epoch - 1] = time.time()
-        if epoch == 1 or log_epoch:
+        if epoch == 1 or epoch % config.log_cadence == 0:
             log_msg = f'Epoch {epoch:4d}/{config.epochs}, Losses '
             for loss_type, loss_dict in loss_outputs.losses.items():
                 log_msg += f"{loss_type}  {loss_dict['lambda'] * loss_dict['mean']:.5f}     "
             logger.info(log_msg)
-        if epoch < config.epochs:
-            time_stamps[6, epoch] = time.time()
 
-    if best_model_out.rel_vel is None:  # skipped that epoch: same weights -> same rel_vel
+    if best_model_out.rel_vel is None:  # not a metric epoch: rebuild v from the best weights
         best_func = copy.deepcopy(func)
         best_func.load_state_dict(best_st_dict)
         with torch.no_grad():
-            best_model_out = ModelOutputs(_rel_vel(config, best_func, coord_tensor),
-                                          best_model_out.abs_phi, None)
+            best_model_out.rel_vel = velocity(best_func, coord_tensor, config.time_points - 1)
 
-    return RegistrationResult(
-        model_outputs=best_model_out,
-        loss_outputs=best_loss_out,
-        best_moving=best_moving,
-        st_dict=best_st_dict,
-        epoch=best_epoch,
-        all_metrics=all_metrics,
-        time_stamps=time_stamps,
-        coords=coords,
-    )
+    return RegistrationResult(model_outputs=best_model_out, loss_outputs=best_loss_out,
+                              best_moving=best_moving, st_dict=best_st_dict, epoch=best_epoch,
+                              all_metrics=all_metrics)
