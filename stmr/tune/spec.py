@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Score of a case = metric(best-loss recon) - metric(zero-filled recon), both against the GT.
 # All three are higher-is-better, so every study maximizes.
-METRICS = ("crop_psnr", "full_psnr", "official_ssim")
+METRICS = ("crop_psnr", "full_psnr", "official_ssim", "official_psnr")
 SAMPLERS = ("tpe", "gp", "random")
 PRUNERS = ("wilcoxon", "median", "none")
 

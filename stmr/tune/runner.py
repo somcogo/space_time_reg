@@ -225,16 +225,17 @@ def _tail(path: str, n_bytes: int = 4000) -> str:
 # --- scoring ----------------------------------------------------------------------------------
 
 def image_metrics(x, gt) -> dict[str, float]:
-    """The pipeline's own CMR metrics (cmrx_crop box, gt.max() data range) + the official SSIM."""
-    from stmr.metrics.metric_utils import add_cmr_eval_metrics, cmrx_official_ssim
+    """The pipeline's own CMR metrics (cmrx_crop box, gt.max() data range) + the official
+    CMRxRecon SSIM and PSNR (frames 0-2, self-normalised)."""
+    from stmr.metrics.metric_utils import add_cmr_eval_metrics
 
     m = add_cmr_eval_metrics(x, gt, {})
-    official = m.get("cmr evals official/ssim")
     return {
         "crop_psnr": float(m["cmr evals all/cropped psnr"]),
         "full_psnr": float(m["cmr evals all/full psnr"]),
         "crop_ssim": float(m["cmr evals all/cropped ssim"]),
-        "official_ssim": float(official) if official is not None else cmrx_official_ssim(x, gt),
+        "official_ssim": float(m["cmr evals official/ssim"]),
+        "official_psnr": float(m["cmr evals official/psnr"]),
     }
 
 
