@@ -167,24 +167,26 @@ def create_figure_for_losses(pdf: PdfPages, losses: dict, debug_losses: dict, ep
     # metric-only entries (GT error sum/max[, init]) live only in `losses`, so iterating
     # debug_losses already excludes zero-weight losses and non-loss metrics.
     fontsize = 12
+    has_sim = 'Similarity loss' in losses  # not computed for a frozen recon
     other_names = [name for name in debug_losses if name != 'Similarity loss']
-    n_cols = 1 + 2 * len(other_names)
-    T = losses['Similarity loss'].shape[1]
+    n_cols = int(has_sim) + 2 * len(other_names)
+    T = losses['GT error sum'].shape[1]
 
     f, a = plt.subplots(T, n_cols, squeeze=False)
     f.set_size_inches(3 * n_cols, T * 2)
 
     for t in range(T):
-        a[t,0].plot(epochs, losses['Similarity loss'][:,t])
-        set_loss_yscale(a[t,0], losses['Similarity loss'][:,t])
-        a[t,0].set_title(f'Sim loss t={t}', fontsize=fontsize)
+        if has_sim:
+            a[t,0].plot(epochs, losses['Similarity loss'][:,t])
+            set_loss_yscale(a[t,0], losses['Similarity loss'][:,t])
+            a[t,0].set_title(f'Sim loss t={t}', fontsize=fontsize)
 
         for i, name in enumerate(other_names):
-            w_col, og_col = 1 + 2 * i, 2 + 2 * i
+            w_col, og_col = int(has_sim) + 2 * i, int(has_sim) + 1 + 2 * i
             # 'Reconstruction reg' is per-frame (T entries, like sim); every other
             # regularizer is defined on frame-to-frame transitions (T-1 entries).
             idx = t if losses[name].shape[1] == T else t - 1
-            if idx < 0:
+            if not 0 <= idx < losses[name].shape[1]:
                 a[t,w_col].axis("off")
                 a[t,og_col].axis("off")
                 continue
@@ -244,13 +246,16 @@ def create_figure_for_velocity(pdf: PdfPages, final: np.ndarray, rel_vel: np.nda
 
 def prep_metrics(all_metrics):
     loss_names = [l['name'] for l in all_metrics[0]['losses'].values() if l['name'] != 'Reconstruction reg']
-    T = all_metrics[0]['losses']['sim']['loss'].shape[0]
+    # frames: one 'GT error sum/frame moved t' per frame (sim is not computed for a frozen recon)
+    T = sum(k.startswith('GT error sum/frame moved') for k in all_metrics[0]['metrics'])
     losses = {}
     debug_losses = {}
     
     for name in loss_names:
-        losses[name] = np.zeros((len(all_metrics), T)) if name == 'Similarity loss' else np.zeros((len(all_metrics), T-1))
-        debug_losses[name] = np.zeros((len(all_metrics), T)) if name == 'Similarity loss' else np.zeros((len(all_metrics), T-1))
+        # entries per record: T (sim) or T-1 (per transition)
+        n = next(l['loss'].shape[0] for l in all_metrics[0]['losses'].values() if l['name'] == name)
+        losses[name] = np.zeros((len(all_metrics), n))
+        debug_losses[name] = np.zeros((len(all_metrics), n))
         for i, m in enumerate(all_metrics):
             for l in m['losses'].values():
                 if l['name'] == name:

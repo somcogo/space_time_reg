@@ -9,7 +9,8 @@ from stmr.state import EvalInputs, Inputs, RegistrationResult
 from stmr.utils.logging import log_metrics
 
 # Logged at the end of the run, for the best-epoch state.
-SUMMARY_KEYS = ('cmr evals official/ssim', 'cmr evals all/cropped psnr', 'cmr evals all/full psnr',
+SUMMARY_KEYS = ('cmr evals official/ssim', 'cmr evals official/psnr', 'cmr evals all/cropped psnr',
+                'cmr evals all/full psnr',
                 'dc/measured residual', 'dc/unmeasured error', 'motion/detJ_min',
                 'motion/fold_frac', 'motion/recon warp_residual_ratio_crop',
                 'motion/gt warp_residual_ratio_crop', 'known motion/epe_crop',

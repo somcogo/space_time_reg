@@ -23,7 +23,7 @@ seed: 0
 # data / mask
 time_points: 12
 start_frame: 0
-slice: 0
+slice: 3
 factor: 4
 mask: st
 normalize_data: true

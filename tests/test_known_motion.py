@@ -124,3 +124,18 @@ def test_fixed_motion_outputs():
     with pytest.raises(ValueError, match="synth_flow"):
         get_fixed_motion_outputs(_cfg(fixed_motion="gt"), inputs,
                                  EvalInputs(init_recon=gt, zero_filled=gt, gt_im=gt))
+
+
+def test_fixed_motion_from_a_saved_phi(tmp_path):
+    gt = _frames()
+    _, phi = synthesize(_cfg(), gt)
+    inputs = Inputs(moving=gt.clone(), fixed=None, forward=None, phi_shape=[-1, H, W, 2])
+    ev = EvalInputs(init_recon=gt, zero_filled=gt, gt_im=gt)
+    torch.save({"phi": phi, "other": 1}, tmp_path / "res.pt")   # a res.pt
+    torch.save(phi, tmp_path / "phi.pt")                           # a bare tensor
+    for name in ("res.pt", "phi.pt"):
+        cfg = _cfg(synth_flow="", fixed_motion=str(tmp_path / name))
+        assert torch.equal(get_fixed_motion_outputs(cfg, inputs, ev).abs_phi, phi)
+    torch.save(phi[:1], tmp_path / "short.pt")
+    with pytest.raises(ValueError, match="shape"):
+        get_fixed_motion_outputs(_cfg(synth_flow="", fixed_motion=str(tmp_path / "short.pt")), inputs, ev)

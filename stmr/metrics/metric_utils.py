@@ -95,21 +95,38 @@ def add_cmr_eval_metrics(moving: torch.Tensor, gt_im: torch.Tensor, metrics: dic
         vals = calc_cmr_eval_metrics(p, g)
         for name, v in zip(('psnr', 'ssim', 'nmse'), vals, strict=True):
             metrics[f'{prefix} all/{region} {name}'] = v.mean()
-            metrics[f'{prefix} first/{region} {name}'] = v[0]
     metrics[f'{prefix} official/ssim'] = cmrx_official_ssim(moving, gt_im)
+    metrics[f'{prefix} official/psnr'] = cmrx_official_psnr(moving, gt_im)
     return metrics
 
 
-def cmrx_official_ssim(pred_recon: torch.Tensor, gt_recon: torch.Tensor) -> float:
-    """SSIM as ranked in the CMRxRecon 2023 challenge (CMRxReconDemo/run4Ranking.m and
-    Evaluation/Evaluation.py calmetric): magnitude, first 3 frames, centre crop round(H/2) x
-    round(W/3), each 2D image divided by its own max (gt AND pred), SSIM with data range 1, mean
-    over the images. The official score also takes the central 2 slices of the stack; a
-    single-slice run is scored on its slice (average the runs of the central slices)."""
+def cmrx_official_images(pred_recon: torch.Tensor,
+                         gt_recon: torch.Tensor) -> list[tuple[np.ndarray, np.ndarray]]:
+    """The 2D images the CMRxRecon 2023 challenge ranks on (CMRxReconDemo/run4Ranking.m and
+    Evaluation/Evaluation.py calmetric), as (pred, gt) pairs: magnitude, first 3 frames, centre
+    crop round(H/2) x round(W/3), float32, each image divided by its own max (gt AND pred).
+    Inputs [T, 2, H, W]. The official score also takes the central 2 slices of the stack; a
+    single-slice run is scored on its slice (average the runs of the central slices). MATLAB's sx
+    (readout) is our W and sy (phase) our H; our images are its transpose, which leaves SSIM and
+    PSNR unchanged."""
     def mag(x):
         return magnitude(x[:3].detach()).cpu().numpy().astype(np.float32)
 
     pred, gt = mag(pred_recon), mag(gt_recon)
     h_from, h_to, w_from, w_to = cmrx_crop(*gt.shape[-2:])
     pred, gt = pred[..., h_from:h_to, w_from:w_to], gt[..., h_from:h_to, w_from:w_to]
-    return float(np.mean([ssim(g / g.max(), p / p.max()) for p, g in zip(pred, gt, strict=True)]))
+    return [(p / p.max(), g / g.max()) for p, g in zip(pred, gt, strict=True)]
+
+
+def cmrx_official_ssim(pred_recon: torch.Tensor, gt_recon: torch.Tensor) -> float:
+    """SSIM as ranked in the CMRxRecon 2023 challenge: SSIM with data range 1 (gt.max() of the
+    self-normalised gt) on cmrx_official_images, mean over the images."""
+    return float(np.mean([ssim(g, p) for p, g in cmrx_official_images(pred_recon, gt_recon)]))
+
+
+def cmrx_official_psnr(pred_recon: torch.Tensor, gt_recon: torch.Tensor) -> float:
+    """PSNR as computed by the CMRxRecon 2023 challenge: PSNR with data range 1 (gt.max() of the
+    self-normalised gt) on cmrx_official_images, mean of the per-image dB values. Unlike the
+    'cropped psnr' of add_cmr_eval_metrics (all frames, pred not rescaled), the pred/pred.max()
+    normalisation makes it blind to a global intensity error."""
+    return float(np.mean([psnr(g, p) for p, g in cmrx_official_images(pred_recon, gt_recon)]))

@@ -34,8 +34,11 @@ def test_cli_overrides():
 @pytest.mark.parametrize("kw, match", [
     (dict(mask="kt"), "mask"),
     (dict(fixed_motion="zero"), "fixed_motion"),
+    (dict(fixed_motion="phi.npy"), "fixed_motion"),
     (dict(fixed_motion="gt"), "synth_flow"),
     (dict(time_points=1), "2 frames"),
+    (dict(recon_epochs=-1), "recon_epochs"),
+    (dict(learn_recon=False, fixed_motion="identity"), "nothing to learn"),
 ])
 def test_finalize_rejects(kw, match):
     with pytest.raises(ValueError, match=match):

@@ -31,6 +31,7 @@ def run(config: Config):
     init_metrics, init_imgs = calc_init_metrics(inputs, eval_inputs)
     log_metrics(config, init_metrics, writer, 0, init_imgs, last_val=True)
     for k in ('cmr evals official/ssim', 'zero-filled official/ssim',
+              'cmr evals official/psnr', 'zero-filled official/psnr',
               'cmr evals all/cropped psnr', 'zero-filled all/cropped psnr'):
         logger.info(f"init: {k:<30} {init_metrics[k]:.4f}")
     if config.init_only:

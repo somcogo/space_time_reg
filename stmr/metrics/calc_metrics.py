@@ -98,11 +98,8 @@ def calculate_metrics(config, func: nn.Module, inputs, eval_inputs, model_output
         metrics['grad_stats/max_grad'] = grads.max()
     abs_phi = model_outputs.abs_phi.detach().cpu()
     rel_phi = (abs_phi - generate_coord_tensor((H, W), 'cpu')).reshape(-1, H, W, 2)
-    sim_grid, log_sim_grid = prep_sim_meas_vis(losses['sim']['loss'].cpu())
     imgs = {
         'flows/flow': prep_flow_vis(rel_phi),
-        'energies/sim_loss': sim_grid,
-        'energies/log_sim_loss': log_sim_grid,
         'grid_deform/grid_def_last_step': prep_grid_def_vis(abs_phi.reshape(-1, H, W, 2)[-1]),
         'imgs/comp_imspace': prep_image_space_comp(moving, gt_im),
     }
@@ -110,6 +107,9 @@ def calculate_metrics(config, func: nn.Module, inputs, eval_inputs, model_output
         reg_last, reg_all, reg_imspace, moving_im = prep_moved_img_vis(loss_outputs.moved_imspace, moving)
         imgs.update({'imgs/reg_last': reg_last, 'imgs/reg_all': reg_all,
                      'imgs/reg_imspace': reg_imspace, 'imgs/moving': moving_im})
+    if 'sim' in losses:  # not computed with a frozen recon
+        imgs['energies/sim_loss'], imgs['energies/log_sim_loss'] = prep_sim_meas_vis(
+            losses['sim']['loss'].cpu())
     if 'imdiff' in losses:
         imgs['energies/im_diff_loss'] = prep_map_vis(losses['imdiff']['loss'].cpu())
     if 'grad_phi' in losses:

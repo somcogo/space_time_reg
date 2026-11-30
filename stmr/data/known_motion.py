@@ -6,7 +6,10 @@ warped, frame after frame, by a *known* motion, so the learned motion can be sco
 frames is added. Enabled by ``Config.synth_flow``.
 """
 
+import math
+
 import torch
+import torch.nn.functional as F
 
 from stmr.data.data_utils import magnitude
 from stmr.utils.spatial_transformer import GridSampleTransformer
@@ -22,10 +25,53 @@ def noise_sigma(gt_im: torch.Tensor) -> torch.Tensor:
     return (diff[:, :, air].pow(2).mean() / 2).sqrt()
 
 
-def known_flow(config, T: int, H: int, W: int, device=None) -> torch.Tensor:
-    """The known deformation phi [T-1, H*W, 2], in the pipeline's convention
-    (warp(I_t, phi_t) = I_{t+1})."""
+def heart_centre(gt_im: torch.Tensor) -> tuple[float, float]:
+    """(row, col) of the heart: the peak of the temporal std of |I|, smoothed at ~12 px, inside
+    the CMRxRecon crop (the moving anatomy of a cine is the heart)."""
+    from stmr.metrics.metric_utils import cmrx_crop
+    sd = magnitude(gt_im).std(0)
+    H, W = sd.shape
+    r = torch.arange(-36, 37., device=sd.device)
+    k = torch.exp(-r ** 2 / (2 * 12. ** 2))
+    k = (k / k.sum()).to(sd)
+    sm = F.conv2d(F.conv2d(sd[None, None], k.view(1, 1, 1, -1), padding=(0, 36)),
+                  k.view(1, 1, -1, 1), padding=(36, 0))[0, 0]
+    h0, h1, w0, w1 = cmrx_crop(H, W)
+    crop = sm[h0:h1, w0:w1]
+    i = int(crop.argmax())
+    return float(h0 + i // crop.shape[1]), float(w0 + i % crop.shape[1])
+
+
+def cardiac_flow(amp: float, T: int, H: int, W: int, centre: tuple[float, float],
+                 sigma: float = 18., twist: float = 0.3, device=None) -> torch.Tensor:
+    """A cardiac-like known motion [T-1, H*W, 2]: radial contraction (systole, the first half of
+    the intervals) then expansion (diastole) about `centre` (px), with a twist of `twist` times
+    the radial part, both under a Gaussian envelope of width `sigma` px, zero far from the heart.
+    Peak displacement `amp` px (times max_k |sin|, ~0.99 at T = 12); the per-interval amplitudes
+    sum to ~0 (the cycle closes)."""
     coord = generate_coord_tensor((H, W), device)
+    span = torch.tensor([(H - 1) / 2, (W - 1) / 2], device=device)
+    px = (coord + 1) * span                                       # (row, col) in px
+    d = px - torch.tensor(centre, device=device)
+    g = torch.exp(-(d ** 2).sum(-1, keepdim=True) / (2 * sigma ** 2))
+    rot = torch.stack([-d[..., 1], d[..., 0]], -1)
+    shape = (d + twist * rot) * g                                  # peak |.| ~ sigma e^-1/2
+    shape = shape / shape.norm(dim=-1).max()
+    n = T - 1
+    a = [amp * math.sin(2 * math.pi * (k + 0.5) / n) for k in range(n)]
+    # pull-back: phi(x) = x + u(x) samples frame t at x + u, so a > 0 (u outward) contracts
+    return coord + torch.stack([a_k * shape / span for a_k in a])
+
+
+def known_flow(config, T: int, H: int, W: int, device=None,
+               gt_im: torch.Tensor | None = None) -> torch.Tensor:
+    """The known deformation phi [T-1, H*W, 2], in the pipeline's convention
+    (warp(I_t, phi_t) = I_{t+1}). gt_im (the real frames) locates the heart for 'cardiac'."""
+    coord = generate_coord_tensor((H, W), device)
+    if config.synth_flow == "cardiac":
+        if gt_im is None:
+            raise ValueError("synth_flow='cardiac' needs the real frames to locate the heart")
+        return cardiac_flow(config.synth_flow_amp, T, H, W, heart_centre(gt_im), device=device)
     if config.synth_flow == "analytic":
         # Smooth field with synth_flow_amp px per component; the sign flips every interval so
         # the frames oscillate instead of drifting out of the field of view.
@@ -48,7 +94,7 @@ def synthesize(config, gt_im: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     """
     T, _, H, W = gt_im.shape
     sigma = noise_sigma(gt_im)  # measured on the real frames, before they are replaced
-    phi = known_flow(config, T, H, W, gt_im.device).to(gt_im.dtype)
+    phi = known_flow(config, T, H, W, gt_im.device, gt_im).to(gt_im.dtype)
 
     frames = [gt_im[:1]]
     for k in range(T - 1):

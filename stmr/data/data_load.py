@@ -42,7 +42,10 @@ def prepare_inputs(config: Config, logger: Logger) -> tuple[Inputs, EvalInputs]:
     zero_filled = ifft2c(mask * fixed)  # = F^H M y, the adjoint applied to the data
 
     # nmAPG from the zero-filled image; .detach() as nmAPG updates its iterate in place.
-    recon = init_using_nmAPG(config, zero_filled.detach().clone(), fixed, mask, logger)
+    if config.recon_epochs > 0:
+        recon = init_using_nmAPG(config, zero_filled.detach().clone(), fixed, mask, logger)
+    else:  # no init solve (with mask='full' the zero-filled image is the GT)
+        recon = zero_filled.detach().clone()
     moving = nn.Parameter(recon.detach().clone())
 
     H, W = gt_im.shape[-2:]

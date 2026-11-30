@@ -41,12 +41,13 @@ class Config:
     # --- known-motion test (data/known_motion.py; off while synth_flow is '') ---
     # The GT frames are replaced by frame 0 warped by a known motion, so the learned motion can
     # be scored against it (metrics/motion_metrics.endpoint_error).
-    synth_flow: str = ""  # '' off | 'analytic' | path to a res.pt whose 'phi' is the known motion
+    synth_flow: str = ""  # '' off | 'analytic' (global cos/sin) | 'cardiac' (heart contraction +
+    #                       twist, synth_flow_amp = peak px) | path to a res.pt whose 'phi' is the motion
     synth_flow_amp: float = 1.0  # analytic: displacement amplitude in px; res.pt: multiplier
     synth_noise: float = 1.0  # fresh noise per frame, in units of the noise std measured in the data
 
     # --- initial reconstruction (nmAPG, analytic gradient) ---
-    recon_epochs: int = 300  # nmAPG iterations
+    recon_epochs: int = 300  # nmAPG iterations; 0 = no init solve, start from the zero-filled image
     tol: float = 0.0  # nmAPG stop on relative change; 0 = always run recon_epochs iterations
     L_init: float = 1.0  # nmAPG's initial Lipschitz estimate (first step = 1/L_init)
 
@@ -61,6 +62,12 @@ class Config:
     siren_omega: float = 30
     last_init_std: float = 1e-6  # last layer ~ N(0, std^2), bias 0: ~1e-3 px initial motion
 
+    # Coordinates the velocity net sees and outputs. 'normalised': [-1, 1] on both axes, so on a
+    # non-square image one unit is a different number of pixels per axis (the net's smoothness
+    # and Adam's step size are then anisotropic in pixels). 'isotropic': the longest axis spans
+    # [-1, 1] and the other one keeps the same pixel spacing, for input and output alike.
+    vel_coords: str = "normalised"
+
     # --- ODE solver (torchdiffeq, fixed step, direct backprop) ---
     solver: str = "euler"
     step_size: float = 0.5
@@ -70,16 +77,44 @@ class Config:
     lr: float = 0.01  # velocity net, cosine-decayed to lr_min over the epochs
     lr_min: float = 0.0
     recon_lr: float = 0.1  # recon, constant
+    learn_recon: bool = True  # False: the recon stays at its initial value, only the motion is learned
     recon_eps: float = 1e-4
     weight_decay: float = 0.0  # velocity net only
     fixed_motion: str = ""  # '' learn the motion | 'identity' (no motion, control)
     #                         | 'gt' the known motion of synth_flow frames (oracle)
+    #                         | path to a .pt with phi (res.pt of a learn_recon=false run)
 
     # --- losses ---
     lambda_st: float = 1.0  # k-space data consistency
     lambda_grad_phi: float = 1e-2  # ||D phi - Id||_F in pixel units
     lambda_recon: float = 0.2  # CRR prior weight, in the nmAPG init and the joint loop alike
     lambda_rl2: float = 1.0  # |I_{t+1}| vs |warp(I_t)| image-space consistency
+    # Velocity norm ||v||_V^2 (the LDDMM / metamorphosis deformation cost), on v_t at the
+    # identity grid, in pixel units, mean over pixels and intervals (losses.velocity_norm):
+    #   'h1'      |D v|^2                     (membrane / diffusion)
+    #   'bending' |D^2 v|^2                   (thin plate: affine motion is free)
+    #   'lddmm'   |v - alpha Lap v|^2         (L = Id - alpha Lap, alpha = v_reg_alpha in px^2)
+    lambda_v: float = 0.0
+    v_reg: str = "h1"
+    v_reg_alpha: float = 4.0
+    # Sobolev (V-) gradient: the gradient of the image term w.r.t. phi is Gaussian-smoothed with
+    # this std (px) before it reaches the velocity net, as LDDMM / metamorphosis descend in the V
+    # metric (K * L2 gradient). 0 = the plain L2 gradient.
+    vgrad_sigma: float = 0.0
+    # Bilinear interpolation at a sub-pixel position s averages the noise: its variance drops by
+    # a(s) = prod_axes ((1 - s)^2 + s^2) <= 1, linearly in s near the grid, so the noisy imdiff
+    # rewards sub-pixel motion even where nothing moves (most where the image is flat).
+    # imdiff_debias subtracts sigma^2 a(s) of every interpolated frame (sigma = the noise std
+    # measured on the frames at the start, known_motion.noise_sigma): an unbiased estimate of
+    # the noise-free residual (white noise; the recon's noise is correlated, so less exact).
+    imdiff_debias: bool = False
+    # Penalty on the imdiff residual r = the intensity change the motion does not explain (the
+    # metamorphosis source term). 'l2' r^2: Gaussian, so a large local change (inflow,
+    # through-plane) is expensive and gets absorbed by the motion or blurred across frames.
+    # 'charbonnier' 2 eps^2 (sqrt(1 + (r / eps)^2) - 1): ~r^2 below imdiff_eps (lambda_rl2 means
+    # the same there), ~2 eps |r| above it, so large local changes are cheap to keep.
+    imdiff_penalty: str = "l2"
+    imdiff_eps: float = 0.02  # in normalised intensity (the data max is 1; noise std ~0.005)
 
     @classmethod
     def field_names(cls):
@@ -103,10 +138,26 @@ class Config:
     def finalize(self):
         if self.mask not in ("st", "full"):
             raise ValueError(f"mask must be 'st' or 'full', got {self.mask!r}")
-        if self.fixed_motion not in ("", "identity", "gt"):
-            raise ValueError(f"fixed_motion must be '', 'identity' or 'gt', got {self.fixed_motion!r}")
+        if self.fixed_motion not in ("", "identity", "gt") and not self.fixed_motion.endswith(".pt"):
+            raise ValueError(f"fixed_motion must be '', 'identity', 'gt' or a .pt path, got {self.fixed_motion!r}")
         if self.fixed_motion == "gt" and not self.synth_flow:
             raise ValueError("fixed_motion='gt' needs frames with a known motion (set synth_flow)")
+        if self.recon_epochs < 0:
+            raise ValueError(f"recon_epochs must be >= 0, got {self.recon_epochs}")
+        if not self.learn_recon and self.fixed_motion:
+            raise ValueError("learn_recon=false with a fixed motion leaves nothing to learn")
+        if self.vel_coords not in ("normalised", "isotropic"):
+            raise ValueError(f"vel_coords must be 'normalised' or 'isotropic', got {self.vel_coords!r}")
+        if self.v_reg not in ("h1", "bending", "lddmm"):
+            raise ValueError(f"v_reg must be 'h1', 'bending' or 'lddmm', got {self.v_reg!r}")
+        if self.imdiff_penalty not in ("l2", "charbonnier"):
+            raise ValueError(f"imdiff_penalty must be 'l2' or 'charbonnier', got {self.imdiff_penalty!r}")
+        if self.imdiff_penalty == "charbonnier" and self.imdiff_eps <= 0:
+            raise ValueError(f"imdiff_eps must be > 0, got {self.imdiff_eps}")
+        if self.imdiff_penalty != "l2" and self.imdiff_debias:
+            raise ValueError("imdiff_debias corrects the l2 penalty's noise term; use imdiff_penalty='l2'")
+        if self.vgrad_sigma < 0:
+            raise ValueError(f"vgrad_sigma must be >= 0, got {self.vgrad_sigma}")
         if self.time_points < 2:
             raise ValueError("the motion model needs at least 2 frames")
         return self

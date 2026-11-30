@@ -2,7 +2,7 @@
 backprop -> Adam) must recover a known motion on fully sampled synthetic frames.
 
 A smooth random texture is carried along the analytic known motion (1.5 px, data/known_motion.py),
-the recon is held at the true frames (recon_lr = 0, no prior), and only the motion is learned.
+the recon is frozen at the true frames (learn_recon=false), and only the motion is learned.
 If any part of the motion path had the wrong sign, axis order or scaling, the learned phi would
 not approach the known one: endpoint error relative to the true motion would stay near 1 (or
 exceed it). ~5 s on a GPU, a few minutes on a busy CPU.
@@ -38,13 +38,20 @@ def _texture():
     return torch.cat([tex, torch.zeros_like(tex)], 1).expand(T, 2, H, W).contiguous()
 
 
-@pytest.fixture(scope="module")
-def recovered(tmp_path_factory):
+# The default motion model, and the LDDMM-style one: isotropic coordinates, a velocity norm and
+# the Sobolev gradient (the known motion is smooth, so neither may cost accuracy).
+MOTION_MODELS = {"default": {},
+                 "lddmm": dict(vel_coords="isotropic", lambda_v=1e-2, vgrad_sigma=2.0)}
+
+
+@pytest.fixture(scope="module", params=list(MOTION_MODELS))
+def recovered(request, tmp_path_factory):
     set_seed(0)
     cfg = Config(device=DEVICE, time_points=T, synth_flow="analytic", synth_flow_amp=1.5,
                  synth_noise=0.0, siren_depth=2, siren_dim=64, siren_omega=30, epochs=300,
-                 lr=1e-3, lr_min=1e-4, recon_lr=0.0, lambda_recon=0.0, lambda_grad_phi=1e-3,
-                 lambda_rl2=1.0, metric_cadence=300, log_cadence=300, mask="full").finalize()
+                 lr=1e-3, lr_min=1e-4, learn_recon=False, lambda_recon=0.0, lambda_grad_phi=1e-3,
+                 lambda_rl2=1.0, metric_cadence=300, log_cadence=300, mask="full",
+                 **MOTION_MODELS[request.param]).finalize()
     frames, phi = synthesize(cfg, _texture())
     frames, phi = frames.to(DEVICE), phi.to(DEVICE)
     mask = torch.ones_like(frames, dtype=torch.bool)
@@ -64,6 +71,11 @@ def test_learned_motion_matches_the_known_motion(recovered):
     assert epe["gt_motion_crop"] == pytest.approx(1.62, abs=0.05)
     assert epe["epe_rel_crop"] < 0.15, epe       # measured 0.087
     assert epe["epe_tissue"] < 0.3, epe          # px
+
+
+def test_frozen_recon_is_untouched(recovered):
+    out, frames, _ = recovered
+    assert torch.equal(out.best_moving, frames)
 
 
 def test_learned_motion_explains_the_frames(recovered):
