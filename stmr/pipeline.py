@@ -29,7 +29,8 @@ def run(config: Config):
 
     inputs, eval_inputs = prepare_inputs(config, logger)
     init_metrics, init_imgs = calc_init_metrics(inputs, eval_inputs)
-    log_metrics(config, init_metrics, writer, 0, init_imgs, last_val=True)
+    log_metrics(config, init_metrics, writer, 0, init_imgs if config.save_visuals else None,
+                last_val=True)
     for k in ('cmr evals official/ssim', 'zero-filled official/ssim',
               'cmr evals official/psnr', 'zero-filled official/psnr',
               'cmr evals all/cropped psnr', 'zero-filled all/cropped psnr'):

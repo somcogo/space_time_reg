@@ -24,8 +24,18 @@ stmr-run --config configs/cmr_tuned_v1.yaml --set init_only=true          # nmAP
 stmr-run --config configs/cmr_tuned_v1.yaml --set mask=full               # no undersampling
 ```
 
-Output in `log/<exp_name>/`: `res.pt`, TensorBoard, and with `save_visuals` `imgs/*.png` and
-`pdfs/` (per-frame images, deformation, velocity, loss curves).
+Output in `log/<exp_name>/`: `res.pt` and TensorBoard scalars. Logging is lean by default:
+`res.pt` holds only what the run produced (`phi`, `moving`, `st_dict`, final metrics and the
+metric curve; the init for `init_only`), ~22 MB instead of ~75 MB. For everything:
+
+```bash
+stmr-run --config configs/cmr_tuned_v1.yaml --set save_visuals=true save_res=full
+```
+
+`save_visuals` adds TensorBoard images, `imgs/*.png` and `pdfs/` (per-frame images, deformation,
+velocity, loss curves). `save_res=full` adds the inputs (`gt_im`, `zero_filled`, `recon_init`,
+`gt_phi`, `fixed`, `mask`) and `vel`, `moved_img_space`. `stmr.metrics.heart_vis` needs it;
+`fixed_motion=<res.pt>` and `synth_flow=<res.pt>` work on a lean one.
 
 ## Checking the motion
 

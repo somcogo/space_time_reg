@@ -56,6 +56,9 @@ LEARNED, TRUE = "#22d3ee", "#fb923c"  # cyan, orange: both read on a grey image
 def load(run: str) -> dict:
     path = run if run.endswith(".pt") else os.path.join(run, "res.pt")
     r = torch.load(path, weights_only=False, map_location="cpu")
+    if "gt_im" not in r:
+        raise ValueError(f"{path} is a lean res.pt (no gt_im); rerun the run with "
+                         "--set save_res=full")
     r["name"] = os.path.basename(os.path.dirname(os.path.abspath(path)))
     return r
 

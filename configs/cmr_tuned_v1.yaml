@@ -64,3 +64,5 @@ lambda_rl2: 1229.1480606146047
 log_cadence: 100
 metric_cadence: 25  # as tuned
 debug: false
+save_visuals: false  # lean logging; --set save_visuals=true save_res=full for everything
+save_res: lean

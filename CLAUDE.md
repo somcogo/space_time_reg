@@ -62,6 +62,10 @@ headline.
 - **Results go to `log/cmr/<study>/<variant>/<scenario>/`**, never only the scratchpad, which
   gets wiped. Put the exact command next to each run, plus a `runs.md` or `jobs.txt` in the
   study folder. `results/` is for curated copies and is gitignored.
+- **Lean logging by default.** Runs use the config defaults, which save no visuals and a lean
+  `res.pt`. Only when I ask for full logging, add `--set save_visuals=true save_res=full`. To
+  get full output for an earlier run, rerun it from its saved command; don't patch the old
+  outputs.
 
 ## GPUs (8× A40, 46 GB, shared machine)
 

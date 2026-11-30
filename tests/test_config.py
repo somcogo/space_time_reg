@@ -20,8 +20,9 @@ def test_unknown_key_raises():
 def test_default_yaml_parses():
     config = Config.from_yaml("configs/cmr_tuned_v1.yaml").finalize()
     assert (config.siren_depth, config.siren_dim, config.siren_omega) == (5, 128, 35)
-    assert config.mask == "st" and config.factor == 4 and config.slice == 0
+    assert config.mask == "st" and config.factor == 4 and config.slice == 3
     assert config.lambda_rl2 == pytest.approx(1229.1480606146047)
+    assert (config.save_visuals, config.save_res) == (False, "lean")  # lean logging by default
 
 
 def test_cli_overrides():
@@ -33,6 +34,7 @@ def test_cli_overrides():
 
 @pytest.mark.parametrize("kw, match", [
     (dict(mask="kt"), "mask"),
+    (dict(save_res="none"), "save_res"),
     (dict(fixed_motion="zero"), "fixed_motion"),
     (dict(fixed_motion="phi.npy"), "fixed_motion"),
     (dict(fixed_motion="gt"), "synth_flow"),

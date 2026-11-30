@@ -24,7 +24,11 @@ class Config:
     log_cadence: int = 10
     metric_cadence: int = 1  # eval metrics + TensorBoard scalars every N epochs (plus first and last)
     debug: bool = False  # TensorBoard image grids during training, nmAPG per-iteration prints
-    save_visuals: bool = True  # final TensorBoard images, imgs/*.png and the summary pdfs
+    save_visuals: bool = False  # TensorBoard images (init + final), imgs/*.png and the summary pdfs
+    save_res: str = "lean"  # res.pt: 'lean' only what the run produced (phi, moving, st_dict,
+    #                        metrics; recon_init for init_only), ~1/4 the size | 'full' also the
+    #                        inputs (gt_im, zero_filled, recon_init, gt_phi, fixed, mask) and vel /
+    #                        moved_img_space, all reproducible from the config: heart_vis needs these
     init_only: bool = False  # stop after the nmAPG init (metrics + res.pt), no motion stage
 
     # --- data: CMRxRecon single-coil cine SAX, one slice ---
@@ -136,6 +140,8 @@ class Config:
         return cls(**{k: _coerce(v, known[k].type) for k, v in data.items()})
 
     def finalize(self):
+        if self.save_res not in ("lean", "full"):
+            raise ValueError(f"save_res must be 'lean' or 'full', got {self.save_res!r}")
         if self.mask not in ("st", "full"):
             raise ValueError(f"mask must be 'st' or 'full', got {self.mask!r}")
         if self.fixed_motion not in ("", "identity", "gt") and not self.fixed_motion.endswith(".pt"):
