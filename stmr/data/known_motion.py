@@ -96,10 +96,17 @@ def synthesize(config, gt_im: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     sigma = noise_sigma(gt_im)  # measured on the real frames, before they are replaced
     phi = known_flow(config, T, H, W, gt_im.device, gt_im).to(gt_im.dtype)
 
-    frames = [gt_im[:1]]
+    real_phase = getattr(config, "synth_phase", False)
+    # synth_phase: carry |frame 0| along the motion and give frame t the real frame t's phase
+    # (real cine frames change phase between frames: global 180 deg flips, flow); otherwise the
+    # complex frame 0 is carried, so every frame has frame 0's (moving) phase.
+    start = magnitude(gt_im[:1]).unsqueeze(1) if real_phase else gt_im[:1]
+    frames = [start]
     for k in range(T - 1):
         frames.append(GridSampleTransformer(phi[k:k + 1], [-1, H, W, 2]).apply(frames[-1]))
     frames = torch.cat(frames)
+    if real_phase:  # [T, 1, H, W] magnitudes x [T, 2, H, W] unit phases
+        frames = frames * (gt_im / magnitude(gt_im).unsqueeze(1).clamp_min(1e-12))
 
     if config.synth_noise:
         gen = torch.Generator(device=gt_im.device).manual_seed(config.seed)

@@ -40,6 +40,8 @@ class Config:
     #                   | 'full' every row (no undersampling)
     factor: int = 4
     acs_lines: int = 24  # fully sampled centre rows in the 'st' mask (the challenge's 24)
+    mask_shift: int = 0  # diagnostic: 'st' rows of frame t offset by t * mask_shift (mod factor);
+    #                      0 = the static challenge mask
     normalize_data: bool = True  # divide k-space by the max GT magnitude over the loaded frames
 
     # --- known-motion test (data/known_motion.py; off while synth_flow is '') ---
@@ -49,6 +51,10 @@ class Config:
     #                       twist, synth_flow_amp = peak px) | path to a res.pt whose 'phi' is the motion
     synth_flow_amp: float = 1.0  # analytic: displacement amplitude in px; res.pt: multiplier
     synth_noise: float = 1.0  # fresh noise per frame, in units of the noise std measured in the data
+    synth_phase: bool = False  # diagnostic: synthetic frames = |frame 0| carried along the motion
+    #                            x the real frame t's phase (default: complex frame 0 carried)
+    synth_blur: str = ""  # diagnostic: .pt with a real k-space 'transfer' [H, W] that filters the
+    #                       (synthetic) frames before they are measured; '' off
 
     # --- initial reconstruction (nmAPG, analytic gradient) ---
     recon_epochs: int = 300  # nmAPG iterations; 0 = no init solve, start from the zero-filled image
@@ -119,6 +125,19 @@ class Config:
     # the same there), ~2 eps |r| above it, so large local changes are cheap to keep.
     imdiff_penalty: str = "l2"
     imdiff_eps: float = 0.02  # in normalised intensity (the data max is 1; noise std ~0.005)
+    # What the temporal term compares the warped frame with (losses.kspace_diff_loss):
+    # 'image'  |x_{t+1}| vs |warp(x_t)|, the default imdiff
+    # 'kspace' M_{t+1} F warp(x_t) vs the measured y_{t+1}: the next frame enters only through
+    #          its measurements, so its recon artefacts (aliasing) cannot drive the motion.
+    #          Complex, per measured sample (lambda_rl2 keeps its per-pixel scale). l2 only.
+    # 'hybrid' the 'kspace' term with the recon detached (drives only the motion) plus the image
+    #          imdiff with phi detached (drives only the recon). l2 only.
+    motion_data: str = "image"
+    # motion_data='kspace' / 'hybrid': 'acs' aligns the frames' phase before comparing them, with
+    # each frame's low-resolution phase from its measured ACS rows (losses.acs_phase); real
+    # frames change phase between frames (often by 180 deg). 'none' compares raw complex values.
+    # 'recon': only magnitudes cross frames (warp(|x_t|)), given frame t+1's own recon phase.
+    kspace_phase: str = "none"
 
     @classmethod
     def field_names(cls):
@@ -148,6 +167,12 @@ class Config:
             raise ValueError(f"fixed_motion must be '', 'identity', 'gt' or a .pt path, got {self.fixed_motion!r}")
         if self.fixed_motion == "gt" and not self.synth_flow:
             raise ValueError("fixed_motion='gt' needs frames with a known motion (set synth_flow)")
+        if self.synth_phase and not self.synth_flow:
+            raise ValueError("synth_phase needs synth_flow")
+        if self.mask_shift < 0:
+            raise ValueError(f"mask_shift must be >= 0, got {self.mask_shift}")
+        if self.synth_blur and not self.synth_blur.endswith(".pt"):
+            raise ValueError(f"synth_blur must be a .pt path, got {self.synth_blur!r}")
         if self.recon_epochs < 0:
             raise ValueError(f"recon_epochs must be >= 0, got {self.recon_epochs}")
         if not self.learn_recon and self.fixed_motion:
@@ -162,6 +187,15 @@ class Config:
             raise ValueError(f"imdiff_eps must be > 0, got {self.imdiff_eps}")
         if self.imdiff_penalty != "l2" and self.imdiff_debias:
             raise ValueError("imdiff_debias corrects the l2 penalty's noise term; use imdiff_penalty='l2'")
+        if self.motion_data not in ("image", "kspace", "hybrid"):
+            raise ValueError(f"motion_data must be 'image', 'kspace' or 'hybrid', got {self.motion_data!r}")
+        if self.motion_data != "image" and (self.imdiff_penalty != "l2" or self.imdiff_debias):
+            raise ValueError(f"motion_data={self.motion_data!r} supports only the plain l2 penalty "
+                             "(imdiff_penalty='l2', imdiff_debias=false)")
+        if self.kspace_phase not in ("none", "acs", "recon"):
+            raise ValueError(f"kspace_phase must be 'none', 'acs' or 'recon', got {self.kspace_phase!r}")
+        if self.kspace_phase != "none" and self.motion_data == "image":
+            raise ValueError("kspace_phase needs motion_data='kspace' or 'hybrid'")
         if self.vgrad_sigma < 0:
             raise ValueError(f"vgrad_sigma must be >= 0, got {self.vgrad_sigma}")
         if self.time_points < 2:

@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from stmr.config import Config
-from stmr.data.data_utils import get_kspace_mask, load_kspace, magnitude
+from stmr.data.data_utils import apply_kspace_transfer, get_kspace_mask, load_kspace, magnitude
 from stmr.data.fft_utils import MaskedFT, fft2c, ifft2c
 from stmr.data.known_motion import synthesize
 from stmr.data.recon_init import init_using_nmAPG
@@ -33,6 +33,12 @@ def prepare_inputs(config: Config, logger: Logger) -> tuple[Inputs, EvalInputs]:
     if config.synth_flow:
         frames, gt_phi = synthesize(config, ifft2c(gt_kspace))
         gt_kspace = fft2c(frames)
+
+    # Diagnostic: the frames filtered by a stored k-space transfer (e.g. the init's resolution
+    # loss without its aliasing); they are then the GT that the run sees and is scored against.
+    if config.synth_blur:
+        transfer = torch.load(config.synth_blur, map_location="cpu", weights_only=False)["transfer"]
+        gt_kspace = apply_kspace_transfer(gt_kspace, transfer)
 
     # The measurements: the GT k-space on the sampled rows, zeros elsewhere.
     fixed = torch.where(mask, gt_kspace, torch.zeros_like(gt_kspace)).to(config.device)

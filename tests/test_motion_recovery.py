@@ -38,10 +38,14 @@ def _texture():
     return torch.cat([tex, torch.zeros_like(tex)], 1).expand(T, 2, H, W).contiguous()
 
 
-# The default motion model, and the LDDMM-style one: isotropic coordinates, a velocity norm and
-# the Sobolev gradient (the known motion is smooth, so neither may cost accuracy).
+# The default motion model, the LDDMM-style one (isotropic coordinates, a velocity norm and the
+# Sobolev gradient; the known motion is smooth, so neither may cost accuracy), and the temporal
+# term compared against the next frame's measured k-space (motion_data='kspace').
 MOTION_MODELS = {"default": {},
-                 "lddmm": dict(vel_coords="isotropic", lambda_v=1e-2, vgrad_sigma=2.0)}
+                 "lddmm": dict(vel_coords="isotropic", lambda_v=1e-2, vgrad_sigma=2.0),
+                 "kspace": dict(motion_data="kspace"),
+                 "kspace_acs": dict(motion_data="kspace", kspace_phase="acs", acs_lines=8),
+                 "hybrid": dict(motion_data="hybrid", kspace_phase="acs", acs_lines=8)}
 
 
 @pytest.fixture(scope="module", params=list(MOTION_MODELS))

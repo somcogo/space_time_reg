@@ -23,6 +23,7 @@ def test_default_yaml_parses():
     assert config.mask == "st" and config.factor == 4 and config.slice == 3
     assert config.lambda_rl2 == pytest.approx(1229.1480606146047)
     assert (config.save_visuals, config.save_res) == (False, "lean")  # lean logging by default
+    assert (config.mask_shift, config.synth_blur) == (0, "")  # diagnostics off by default
 
 
 def test_cli_overrides():
@@ -40,6 +41,8 @@ def test_cli_overrides():
     (dict(fixed_motion="gt"), "synth_flow"),
     (dict(time_points=1), "2 frames"),
     (dict(recon_epochs=-1), "recon_epochs"),
+    (dict(mask_shift=-1), "mask_shift"),
+    (dict(synth_blur="h.npy"), "synth_blur"),
     (dict(learn_recon=False, fixed_motion="identity"), "nothing to learn"),
 ])
 def test_finalize_rejects(kw, match):

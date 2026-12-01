@@ -55,14 +55,31 @@ def get_kspace_mask(config, shape: torch.Size) -> torch.Tensor:
     'st': rows 0, f, 2f, ... plus the ACS. At acs=24 this is the challenge's AccFactor04/08/10
     mask (69 / 47 / 42 of 204 rows, so the effective acceleration is 2.96 / 4.34 / 4.86).
     'full': every row (fully sampled).
+
+    config.mask_shift (diagnostic, default 0 = the static challenge mask): frame t samples the
+    equispaced rows offset by (t * mask_shift) mod f, plus the same ACS, so the aliasing moves
+    from frame to frame at the same acceleration.
     """
-    h = shape[-2]
+    T, h = shape[0], shape[-2]
+    shift = getattr(config, "mask_shift", 0)
     if config.mask == "full":
-        rows = set(range(h))
+        frame_rows = [set(range(h))] * T
     elif config.mask == "st":
-        rows = acs_rows(h, config.acs_lines) | set(range(0, h, config.factor))
+        acs = acs_rows(h, config.acs_lines)
+        frame_rows = [acs | set(range((t * shift) % config.factor, h, config.factor))
+                      for t in range(T)]
     else:
         raise ValueError(f"Unknown mask {config.mask!r}; 'st' or 'full'")
     mask = torch.zeros(shape, dtype=torch.bool)
-    mask[..., sorted(rows), :] = True
+    for t, rows in enumerate(frame_rows):
+        mask[t, ..., sorted(rows), :] = True
     return mask
+
+
+def apply_kspace_transfer(kspace: torch.Tensor, transfer: torch.Tensor) -> torch.Tensor:
+    """k-space [T, 2, H, W] times a real transfer function [H, W] (the same for every frame and
+    both complex channels): a linear, shift-invariant filter of the image (synth_blur)."""
+    if transfer.shape != kspace.shape[-2:]:
+        raise ValueError(f"transfer of shape {tuple(transfer.shape)} for k-space of shape "
+                         f"{tuple(kspace.shape)}")
+    return kspace * transfer.to(kspace)

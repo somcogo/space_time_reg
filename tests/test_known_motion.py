@@ -139,3 +139,22 @@ def test_fixed_motion_from_a_saved_phi(tmp_path):
     torch.save(phi[:1], tmp_path / "short.pt")
     with pytest.raises(ValueError, match="shape"):
         get_fixed_motion_outputs(_cfg(synth_flow="", fixed_motion=str(tmp_path / "short.pt")), inputs, ev)
+
+
+def test_synth_phase_gives_each_frame_the_real_phase_and_keeps_the_motion():
+    # Magnitudes follow the known motion exactly; each frame carries the real frame's phase.
+    from stmr.data.data_utils import magnitude
+    gt = _frames()
+    flip = torch.tensor([1., -1., 1.]).view(3, 1, 1, 1)                # a 180 deg flip at frame 1
+    gt = gt * flip
+    frames, phi = synthesize(_cfg(synth_phase=True), gt)
+    mag = magnitude(frames)
+    assert torch.allclose(mag[0], magnitude(gt[:1])[0], atol=1e-6)
+    for k in range(2):
+        warped = GridSampleTransformer(phi[k:k + 1], [-1, H, W, 2]).apply(mag[k:k + 1, None])[:, 0]
+        assert torch.allclose(mag[k + 1:k + 2], warped, atol=1e-6)
+    m = magnitude(gt) > 0.1 * magnitude(gt).max()
+    unit_f, unit_g = frames / mag.unsqueeze(1).clamp_min(1e-12), gt / magnitude(gt).unsqueeze(1)
+    assert torch.allclose(unit_f.permute(1, 0, 2, 3)[:, m], unit_g.permute(1, 0, 2, 3)[:, m], atol=1e-5)
+    with pytest.raises(ValueError, match="synth_phase"):
+        Config(synth_phase=True).finalize()

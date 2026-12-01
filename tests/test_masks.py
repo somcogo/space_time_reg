@@ -1,9 +1,10 @@
+import math
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from stmr.data.data_utils import get_kspace_mask
+from stmr.data.data_utils import apply_kspace_transfer, get_kspace_mask
 
 _SHAPE = (12, 2, 204, 8)  # [T, 2, H, W], H = the challenge's 204 phase-encode rows
 
@@ -42,3 +43,32 @@ def test_full_mask_samples_everything():
 def test_unknown_mask_raises():
     with pytest.raises(ValueError, match="Unknown mask"):
         _mask(mask="kt")
+
+
+def test_mask_shift_zero_is_the_static_mask():
+    assert torch.equal(_mask(mask_shift=0), _mask())
+
+
+@pytest.mark.parametrize("shift", [1, 3])
+def test_mask_shift_moves_the_equispaced_rows(shift):
+    # Frame t samples rows (t * shift) mod f, f + that, ... and the same ACS rows 90..113.
+    m = _mask(mask_shift=shift)
+    for t in range(_SHAPE[0]):
+        rows = _rows(m, t)
+        off = (t * shift) % 4
+        assert rows == set(range(90, 114)) | set(range(off, 204, 4))
+        assert abs(len(rows) - 69) <= 1                               # same acceleration
+    assert not torch.equal(m[0], m[1])
+    assert torch.equal(m[0], m[4 // math.gcd(4, shift)])               # period f / gcd(f, shift)
+    assert torch.equal(m, m[..., :1].expand_as(m)) and torch.equal(m[:, 0], m[:, 1])
+
+
+def test_kspace_transfer():
+    k = torch.randn(3, 2, 6, 5)
+    assert torch.equal(apply_kspace_transfer(k, torch.ones(6, 5)), k)
+    h = torch.ones(6, 5)
+    h[2] = 0.
+    out = apply_kspace_transfer(k, h)
+    assert (out[:, :, 2] == 0).all() and torch.equal(out[:, :, 3:], k[:, :, 3:])
+    with pytest.raises(ValueError, match="transfer"):
+        apply_kspace_transfer(k, torch.ones(5, 6))

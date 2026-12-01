@@ -226,3 +226,173 @@ def test_charbonnier_imdiff_is_l2_for_small_and_linear_for_large_residuals():
     assert ch.flatten()[:2] == pytest.approx(r.flatten()[:2] ** 2, rel=0.01)  # |r| << eps: r^2
     assert ch.flatten()[-1].item() == pytest.approx(2 * eps * 2.0, rel=0.02)  # |r| >> eps: 2 eps |r|
     assert (ch <= l2 + 1e-15).all()
+
+
+def _kspace_inputs(frames, mask):
+    from stmr.data.fft_utils import MaskedFT, fft2c
+    return Inputs(moving=frames.clone().requires_grad_(True), fixed=fft2c(frames) * mask,
+                  forward=MaskedFT(mask), phi_shape=SHAPE)
+
+
+def _warped_frames(phi):
+    """Frame 0 (a smooth complex texture) and frame 1 = warp(frame 0, phi): pull-back, exact."""
+    g = torch.Generator().manual_seed(0)
+    f0 = torch.nn.functional.avg_pool2d(torch.randn(1, 2, H + 4, W + 4, generator=g,
+                                                    dtype=torch.float64), 5, 1)
+    f1 = GridSampleTransformer(phi, SHAPE).apply(f0)
+    return torch.cat([f0, f1])
+
+
+def test_kspace_diff_vanishes_for_the_true_motion_and_sees_a_wrong_one():
+    from stmr.losses.losses import kspace_diff_loss
+    coord = generate_coord_tensor((H, W), "cpu", dtype=torch.float64)
+    u = _field_px(lambda p: torch.stack([0.7 * torch.ones_like(p[..., 0]),
+                                         -1.2 * torch.ones_like(p[..., 1])], -1))
+    phi = coord[None] + u
+    frames = _warped_frames(phi)
+    mask = torch.zeros(frames.shape, dtype=torch.bool)
+    mask[..., ::3, :] = True                                          # undersampled rows
+    inputs = _kspace_inputs(frames, mask)
+    right = ModelOutputs(None, phi, GridSampleTransformer(phi, SHAPE))
+    ident = ModelOutputs(None, coord[None], GridSampleTransformer(coord[None], SHAPE))
+    l_right, moved = kspace_diff_loss(inputs, right)
+    l_ident, _ = kspace_diff_loss(inputs, ident)
+    assert l_right.shape == (1, 1, H, W) and moved.shape == (1, 1, H, W)
+    assert l_right.max() < 1e-20 and l_ident.mean() > 1e-4
+    # only frame t+1's measured samples count: zero off its mask
+    assert (l_ident[0, 0, 1::3] == 0).all() and (l_ident[0, 0, 2::3] == 0).all()
+
+
+def test_kspace_diff_matches_the_complex_image_residual_when_fully_sampled():
+    # Parseval: with every sample measured, the mean is the per-pixel complex image residual.
+    from stmr.losses.losses import kspace_diff_loss
+    coord = generate_coord_tensor((H, W), "cpu", dtype=torch.float64)
+    frames = _warped_frames(coord[None] + _field_px(lambda p: 0.5 * torch.ones_like(p)))
+    inputs = _kspace_inputs(frames, torch.ones(frames.shape, dtype=torch.bool))
+    ident = ModelOutputs(None, coord[None], GridSampleTransformer(coord[None], SHAPE))
+    l, _ = kspace_diff_loss(inputs, ident)
+    assert l.mean().item() == pytest.approx((frames[1] - frames[0]).pow(2).sum(0).mean().item(), rel=1e-10)
+
+
+def test_kspace_motion_data_routes_imdiff_and_gives_phi_and_recon_gradients():
+    coord = generate_coord_tensor((H, W), "cpu", dtype=torch.float64)
+    frames = _warped_frames(coord[None] + _field_px(lambda p: 0.8 * torch.ones_like(p)))
+    mask = torch.zeros(frames.shape, dtype=torch.bool)
+    mask[..., ::2, :] = True
+    inputs = _kspace_inputs(frames, mask)
+    phi = coord[None].clone().requires_grad_(True)
+    mo = ModelOutputs(None, phi, GridSampleTransformer(phi, SHAPE))
+    cfg = Config(motion_data="kspace", lambda_rl2=1.0, lambda_grad_phi=0.0, lambda_recon=0.0,
+                 lambda_st=0.0).finalize()
+    losses = {k: v for k, v in get_loss_specs(cfg).items() if k == 'imdiff'}
+    loss, _ = calculate_losses(inputs, mo, coord, losses, None, cfg)
+    loss.backward()
+    assert phi.grad.abs().sum() > 0 and inputs.moving.grad[0].abs().sum() > 0
+    # the default ('image') is the magnitude imdiff, a different value
+    l_img, _ = calculate_losses(inputs, mo, coord, losses, None, Config(lambda_rl2=1.0).finalize())
+    assert not torch.isclose(loss.detach(), l_img.detach())
+
+
+@pytest.mark.parametrize("kw", [dict(motion_data="kdiff"),
+                                dict(motion_data="kspace", imdiff_penalty="charbonnier"),
+                                dict(motion_data="kspace", imdiff_debias=True)])
+def test_config_rejects_bad_motion_data(kw):
+    with pytest.raises(ValueError, match="motion_data"):
+        Config(**kw).finalize()
+
+
+def test_kspace_acs_phase_removes_a_phase_change_between_frames():
+    # Frame 0 = a positive texture with phase alpha, frame 1 = the warped texture with phase beta
+    # (real cine frames flip phase between frames). Compared raw, the true motion leaves the
+    # whole phase change as residual; aligned with the ACS phase maps, almost nothing.
+    from stmr.data.fft_utils import MaskedFT, fft2c
+    from stmr.losses.losses import acs_phase, kspace_diff_loss
+    h, w, acs = 48, 40, 8
+    shape = [-1, h, w, 2]
+    g = torch.Generator().manual_seed(1)
+    tex = 1.0 + torch.nn.functional.avg_pool2d(torch.rand(1, 1, h + 6, w + 6, generator=g,
+                                                          dtype=torch.float64), 7, 1)
+    coord = generate_coord_tensor((h, w), "cpu", dtype=torch.float64)
+    span = torch.tensor([(h - 1) / 2, (w - 1) / 2], dtype=torch.float64)
+    phi = coord[None] + torch.tensor([0.6, -0.9], dtype=torch.float64) / span
+    tr = GridSampleTransformer(phi, shape)
+    t0, t1 = tex, tr.apply(tex)
+    al, be = 0.4, 0.4 + math.pi                                       # a 180 deg flip
+    frames = torch.cat([torch.cat([t0 * math.cos(al), t0 * math.sin(al)], 1),
+                        torch.cat([t1 * math.cos(be), t1 * math.sin(be)], 1)])
+    mask = torch.zeros(frames.shape, dtype=torch.bool)
+    mask[..., ::2, :] = True
+    mask[..., h // 2 - acs // 2: h // 2 + acs // 2, :] = True          # the ACS rows
+    inputs = Inputs(moving=frames.clone(), fixed=fft2c(frames) * mask, forward=MaskedFT(mask),
+                    phi_shape=shape)
+    p = acs_phase(inputs.fixed, acs)
+    # unit modulus away from the border (the eps regulariser shrinks it where the low-res
+    # magnitude drops, at the image edge)
+    assert torch.allclose(p.pow(2).sum(1)[:, 4:-4, 4:-4], torch.ones(2, h - 8, w - 8, dtype=torch.float64),
+                          atol=1e-2)
+    mo = ModelOutputs(None, phi, tr)
+    l_none, _ = kspace_diff_loss(inputs, mo, 'none', acs)
+    l_acs, _ = kspace_diff_loss(inputs, mo, 'acs', acs)
+    assert l_acs.mean() < 1e-3 * l_none.mean()
+
+
+@pytest.mark.parametrize("kw", [dict(kspace_phase="acs"), dict(motion_data="kspace", kspace_phase="low")])
+def test_config_rejects_bad_kspace_phase(kw):
+    with pytest.raises(ValueError, match="kspace_phase"):
+        Config(**kw).finalize()
+
+
+def test_hybrid_splits_the_gradients_kspace_to_phi_image_to_recon():
+    from stmr.losses.losses import hybrid_diff_loss, kspace_diff_loss
+    coord = generate_coord_tensor((H, W), "cpu", dtype=torch.float64)
+    frames = _warped_frames(coord[None] + _field_px(lambda p: 0.8 * torch.ones_like(p)))
+    mask = torch.zeros(frames.shape, dtype=torch.bool)
+    mask[..., ::2, :] = True
+    u0 = _field_px(lambda p: 0.3 * torch.ones_like(p))
+
+    def grads(fn):
+        inputs = _kspace_inputs(frames, mask)
+        phi = (coord[None] + u0).clone().requires_grad_(True)
+        l, _ = fn(inputs, ModelOutputs(None, phi, GridSampleTransformer(phi, SHAPE)))
+        l.mean().backward()
+        return phi.grad, inputs.moving.grad
+
+    g_phi, g_x = grads(hybrid_diff_loss)
+    # phi only sees the k-space term (with the recon held fixed) ...
+    def k_frozen_x(inputs, mo):
+        return kspace_diff_loss(Inputs(inputs.moving.detach(), inputs.fixed, inputs.forward,
+                                       inputs.phi_shape), mo)
+    assert torch.allclose(g_phi, grads(k_frozen_x)[0])
+    # ... the recon only the image imdiff (with phi held fixed)
+    def i_frozen_phi(inputs, mo):
+        p = mo.abs_phi.detach()
+        return im_space_l2_loss(inputs, ModelOutputs(None, p, GridSampleTransformer(p, SHAPE)))
+    assert torch.allclose(g_x, grads(i_frozen_phi)[1])
+    assert g_phi.abs().sum() > 0 and g_x.abs().sum() > 0
+
+
+def test_kspace_recon_phase_needs_no_phase_match_between_frames():
+    # Frames with different, spatially varying phase: frame 1 = warp(|frame 0|) x its own phase.
+    # With the recon = the frames, 'recon' explains frame 1's data exactly at the true motion;
+    # raw complex comparison does not.
+    from stmr.data.fft_utils import MaskedFT, fft2c
+    from stmr.losses.losses import kspace_diff_loss
+    coord = generate_coord_tensor((H, W), "cpu", dtype=torch.float64)
+    phi = coord[None] + _field_px(lambda p: torch.stack([0.7 * torch.ones_like(p[..., 0]),
+                                                         -0.4 * torch.ones_like(p[..., 1])], -1))
+    tr = GridSampleTransformer(phi, SHAPE)
+    g = torch.Generator().manual_seed(2)
+    tex = 1.0 + torch.nn.functional.avg_pool2d(torch.rand(1, 1, H + 4, W + 4, generator=g,
+                                                          dtype=torch.float64), 5, 1)
+    th = torch.nn.functional.avg_pool2d(6 * torch.rand(2, 1, H + 4, W + 4, generator=g,
+                                                       dtype=torch.float64), 5, 1)
+    mags = torch.cat([tex, tr.apply(tex)])
+    frames = torch.cat([mags * torch.cos(th), mags * torch.sin(th)], 1)
+    mask = torch.zeros(frames.shape, dtype=torch.bool)
+    mask[..., ::2, :] = True
+    inputs = Inputs(moving=frames.clone(), fixed=fft2c(frames) * mask, forward=MaskedFT(mask),
+                    phi_shape=SHAPE)
+    mo = ModelOutputs(None, phi, tr)
+    l_recon, _ = kspace_diff_loss(inputs, mo, 'recon')
+    l_none, _ = kspace_diff_loss(inputs, mo, 'none')
+    assert l_recon.max() < 1e-12 and l_none.mean() > 1e-3     # eps inside |.|: ~1e-15
