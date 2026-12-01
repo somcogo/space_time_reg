@@ -2,11 +2,8 @@
 __pycache__
 log
 .vscode
-data/plot
-data/*
+/data
 pres
-data/cell_tracking
-data/4D-Lung
 figs
 stmr.egg-info
 research_notes
