@@ -24,7 +24,8 @@ slices**.
 
 Everything else is a diagnostic. That includes motion-only runs (`learn_recon=false`),
 known-motion EPE, folds and crop PSNR. A diagnostic can explain a result, but it can't be the
-headline.
+headline. The one exception is stage 1 of [staged motion work](#staged-motion-work), on synthetic
+frames only.
 
 - **Scored slices.** The official score uses frames 0–2 of the central 2 slices of each stack:
   0-based `round(sz/2)-2` and `round(sz/2)-1`, with MATLAB rounding. The rule is in
@@ -43,6 +44,31 @@ headline.
 - If a task's success criterion doesn't fit the above, or is unclear, **ask before building a
   benchmark**.
 
+### Staged motion work
+
+Motion fixes go through three stages, in order. A change moves to the next stage only if it passes
+the gate of the current one.
+
+| stage | data | headline | diagnostics | gate to next stage |
+|---|---|---|---|---|
+| 1. synthetic | `synth_flow=…` at AF4 | crop PSNR full − init (`cmr evals all/`), and the share of the oracle gap closed: (variant − init) / (oracle − init) | EPE on moving tissue (> 0.25 px), recovered fraction, official metrics | better than `tuned_v1` on ≥ 7/8 scored slices |
+| 2. fully sampled real | `mask=full` | **TODO: decide** | warp residual ratio, overlays, myocardial edge fringes, cycle consistency | **TODO** |
+| 3. undersampled real | AF4 real | the official rule above, ~20 slices | — | — |
+
+- Every stage-1 number states which synthetic it comes from (cardiac / replayed motion, real phase
+  or not, intensity change or not), because the results differ a lot between them.
+- Don't compare numbers across stages in one table or list without saying which metric each uses.
+- A stage-1 win is not a result. It earns a stage-3 run.
+
+## Claims
+
+- Label each conclusion **measured**, **inferred** or **speculation**.
+- For each headline conclusion, name the strongest alternative explanation and the result that
+  would overturn it.
+- A conclusion that rests on fewer than ~20 slices, or on one diagnostic, is a hint. Say so, and
+  don't make it the headline.
+- When a new result contradicts an earlier claim, say so first: "I withdraw X because Y".
+
 ## How to work
 
 - **Open-ended tasks** ("look into X and fix it"): first report the diagnosis, a ranked list of
@@ -54,6 +80,14 @@ headline.
 
 ## Experiments
 
+- **Every proposed experiment comes as a card**, in the proposal itself:
+  - **Data:** which frames, how they are generated, what sampling.
+  - **Learned / frozen:** what trains, what is held fixed, and where the fixed part comes from.
+  - **Compared against:** the paired baseline.
+  - **Decision:** "if X > threshold, we do A; otherwise B".
+  - **Runs × ETA.**
+- **Define each new term** (e.g. "replay frames", "hybrid") the first time it appears, inside the
+  card. Keep the name after that, and add it to the study's glossary in `plan.md`.
 - **Before launching**, state the run matrix (variants × scenarios × patients/slices), the run
   count and an ETA. If it's more than ~10 runs, wait for my OK.
 - **Run through the normal pipeline** (`stmr-run --config configs/cmr_tuned_v1.yaml --set ...`)
@@ -66,6 +100,22 @@ headline.
   `res.pt`. Only when I ask for full logging, add `--set save_visuals=true save_res=full`. To
   get full output for an earlier run, rerun it from its saved command; don't patch the old
   outputs.
+
+## Study plans
+
+- Each study has a tracked `studies/<study>/plan.md`. `log/` is gitignored, so it can't go there.
+  It holds:
+  - the current stage and its gate;
+  - a hypothesis table (hypothesis, status, evidence link);
+  - decisions I made, with dates;
+  - open questions for me;
+  - a glossary;
+  - links to the `log/cmr/...` result folders.
+- Read it at the start of a session. Update it after every finished experiment and every decision
+  I make, before replying.
+- When a stage's gate is passed or failed, say so and suggest starting a new session from the
+  plan.
+- Write the headline findings into the plan. A report under `log/` is local to this machine.
 
 ## GPUs (8× A40, 46 GB, shared machine)
 
@@ -84,6 +134,8 @@ headline.
 
 - **Branches:**
   - `motion_audit`: the stripped 2D single-coil path (this README).
+  - `motion_audit_diag`: `motion_audit` plus the opt-in diagnostics and k-space motion terms of
+    the motion audit (study `motion_audit`).
   - `soft_con`: the full code base (multi-coil, 3D, LAX, tuning). `origin/soft_con` can be ahead
     of the local branch, so `git fetch` before reading it.
   - `main`.
